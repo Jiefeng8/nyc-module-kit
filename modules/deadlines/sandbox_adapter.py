@@ -180,10 +180,14 @@ class E2BDeadlines:
     def evaluate_synthetic(self):
         return self._run({"operation": "replay"}, _score, fixture=True)
 
-    def render_pdf(self, kind, facts):
+    def render_pdf(self, kind, facts, *, lang="en"):
         """Render an already authorized and projected packet. Does not approve it."""
         if kind not in packets.SUPPORTED_KINDS or packets._project_facts(kind, facts, "", stored=True) != facts:
             raise SandboxError("PDF rendering requires projected packet evidence.")
+        if lang not in packets.pdf_locale.LANGUAGES:
+            raise SandboxError("Unsupported PDF packet language.")
+        if lang != "en":
+            return self._run({"operation": "pdf", **packets._localized_recipe(kind, facts, lang)}, _pdf)
         lines = packets._packet_lines(kind, facts)
         job = {"operation": "pdf", "title": packets.TITLES[kind], "lines": lines, "notice": packets.UNOFFICIAL_NOTICE}
         return self._run(job, _pdf)

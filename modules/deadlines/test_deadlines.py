@@ -1917,7 +1917,7 @@ class OfflinePdfPacketTests(unittest.TestCase):
             ("heat_log", [], {}),
             ("heat_log", [None], {}),
             ("heat_log", [{"source": "private source"}], {}),
-            ("heat_log", [{"source": "KNYC"}], {"lang": "es"}),
+            ("heat_log", [{"source": "KNYC"}], {"lang": "unsupported"}),
         ):
             with self.subTest(kind=kind, facts=facts, options=options), self.assertRaises(ValueError):
                 self.propose(kind, facts, **options)

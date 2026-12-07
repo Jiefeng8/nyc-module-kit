@@ -26,6 +26,8 @@ def run_job(job, fixture=None):
         return verify_summons.verify_summons(case["report"], replay._replay_inputs(fixture, case))
     if operation == "replay" and set(job) == {"operation"}:
         return replay.evaluate_synthetic_replay(fixture)
+    if operation == "pdf" and set(job) == {"operation", "lines", "glyphs", "lang"}:
+        return pdf_render.build_localized_pdf(job["lines"], job["glyphs"], job["lang"])
     if operation == "pdf" and set(job) == {"operation", "title", "lines", "notice"}:
         title, lines, notice = job["title"], job["lines"], job["notice"]
         if (title not in ("Hearing checklist", "Heat log") or notice != "Unofficial summary of public records"
