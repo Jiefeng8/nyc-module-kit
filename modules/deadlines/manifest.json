@@ -1,0 +1,88 @@
+{
+  "module": "deadlines",
+  "version": "0.1.0",
+  "does": "Checks OATH summons reports, tracks hearing deadlines with tested playbooks, renders cited PDF packets, and runs the shared approval ledger",
+  "for": "New Yorkers tracking OATH hearings and every module proposing user-approved actions",
+  "works_alone": "Runs offline with an in-memory ledger, local date playbooks, and saved OATH fixtures",
+  "sponsors": {
+    "deepagents": "Plain-language explanations and human-in-the-loop pauses only (never date math)",
+    "e2b": "Runs verify_summons, PDF packet rendering, and replay evals with internet off and no keys",
+    "aws": "Bedrock for model calls, DynamoDB for the ledger and deadlines, S3 for rendered packets"
+  },
+  "sources": [
+    {
+      "id": "oath-hearings",
+      "dataset_id": "jz4z-kudi",
+      "name": "OATH Hearings Division Case Status, NYC Open Data",
+      "url": "https://data.cityofnewyork.us/d/jz4z-kudi",
+      "access": "official public API (Socrata)",
+      "terms_checked_on": "2026-12-04",
+      "changes": "daily"
+    }
+  ],
+  "place_keys": ["bbl", "summons_number"],
+  "fact_fields": [
+    "kind",
+    "place",
+    "value",
+    "source",
+    "valid_from",
+    "valid_to",
+    "known_at",
+    "fetched_at",
+    "raw_hash"
+  ],
+  "report_types": [
+    {
+      "kind": "summons",
+      "subject_keys": ["bbl", "summons_number"],
+      "expires_after_days": 90,
+      "official_source": "jz4z-kudi"
+    }
+  ],
+  "verify_handlers": {
+    "summons": "verify_summons:verify_summons"
+  },
+  "card_layers": [
+    {
+      "id": "deadlines.hearings",
+      "owner_team": "deadlines",
+      "kind": "pins",
+      "source_tool": "deadlines_for",
+      "legend": "Upcoming OATH hearings (unofficial summary of public records)"
+    }
+  ],
+  "replay_fixtures": "fixtures/oath_sample.json",
+  "exposes": [
+    {"function": "verify_summons", "kind": "check"},
+    {"function": "run_playbook", "access": "token"},
+    {"function": "deadlines_for", "access": "token"},
+    {"function": "render_packet", "access": "token"},
+    {"function": "propose_action", "access": "token"},
+    {"function": "list_pending_approvals", "access": "token"},
+    {"function": "decide", "access": "web_only"},
+    {"function": "card_decide", "access": "app_only"},
+    {"function": "create_grant", "access": "web_only"},
+    {"function": "list_grants", "access": "token"},
+    {"function": "revoke_grant", "access": "token"},
+    {"function": "pause_autonomy", "access": "token"},
+    {"function": "undo", "access": "token"}
+  ],
+  "calls": [
+    {
+      "module": "enroute-waypoint",
+      "function": "intake",
+      "if_missing": "accepts typed summons number instead of a photo"
+    },
+    {
+      "module": "foundation",
+      "function": "place_lookup",
+      "if_missing": "keeps raw address with place set to UNKNOWN"
+    }
+  ],
+  "safety": {
+    "personal_data": "masked/hashed summons numbers with consent only; no third-party names or photos stored",
+    "acts_without_approval": false,
+    "submits_or_pays": false
+  }
+}
