@@ -61,24 +61,37 @@ _FONTS = {
 }
 
 
+class PDFSetupError(ValueError):
+    """A local dependency or reviewed font file is missing or invalid."""
+
+
+def _font_path(relative):
+    configured = os.environ.get("NYC_DEADLINES_PDF_FONT_DIR")
+    if configured:
+        return Path(configured) / Path(relative).name
+    if os.name == "nt":
+        local = Path(os.environ["LOCALAPPDATA"]) if os.environ.get("LOCALAPPDATA") else Path.home() / "AppData" / "Local"
+        return local / "nyc-module-kit" / "deadlines" / "pdf-fonts" / Path(relative).name
+    return Path("/usr/share/fonts") / relative
+
+
 def glyphs_for(lines, lang):
     """Extract just the required glyph outlines from the pinned host font."""
     try:
         from fontTools.pens.basePen import BasePen
         from fontTools.ttLib import TTFont
     except ImportError:
-        raise ValueError("Localized PDFs require the pinned fontTools dependency on the host.") from None
+        raise PDFSetupError("Install the local PDF dependencies with python -m pip install -r modules/deadlines/pdf-requirements.txt.") from None
 
     relative, digest, face = _FONTS[lang]
-    configured = os.environ.get("NYC_DEADLINES_PDF_FONT_DIR")
-    path = Path(configured) / Path(relative).name if configured else Path("/usr/share/fonts") / relative
+    path = _font_path(relative)
     try:
         with path.open("rb") as source:
             data = source.read(24 * 1024 * 1024 + 1)
     except OSError:
-        raise ValueError("The reviewed host PDF font is unavailable.") from None
+        raise PDFSetupError("Install the reviewed PDF fonts using the instructions in modules/deadlines/TRACK_B_VALIDATION.md.") from None
     if sha256(data).hexdigest() != digest:
-        raise ValueError("The host PDF font does not match the reviewed file.")
+        raise PDFSetupError("The installed PDF font does not match the reviewed file.")
 
     class Outline(BasePen):
         def __init__(self, font, scale):

@@ -8,6 +8,20 @@ from ledger import SQLiteLedger
 
 
 class DemoTests(unittest.TestCase):
+    def test_duplicate_submissions_and_proposals_reuse_reminder(self):
+        with closing(SQLiteLedger()) as ledger:
+            demo = Demo(ledger)
+            demo.submit("")
+            demo.propose("reminder")
+            original = demo.action("reminder")
+            ledger.decide(original["action_id"], "approve", plan_hash=original["plan_hash"], user_id=DEMO_USER)
+            for scenario in ("recorded", "urgent", "recorded"):
+                demo.submit("", scenario)
+                demo.propose("reminder")
+                self.assertEqual(demo.action("reminder")["action_id"], original["action_id"])
+            self.assertEqual(len(ledger.actions), 1)
+            self.assertEqual(len(ledger.executor_registry.calendar_events), 1)
+
     def test_missed_hearing_demo_keeps_unknown_default_notice_date(self):
         with closing(SQLiteLedger()) as ledger:
             demo = Demo(ledger)
@@ -40,6 +54,7 @@ class DemoTests(unittest.TestCase):
             demo = Demo(ledger)
             for day, scenario, expected in (("2027-01-20", "recorded", "contradicted"),
                                             ("2027-01-19", "missing", "unverifiable"),
+                                            ("2027-01-19", "unavailable", "unverifiable"),
                                             ("2027-01-19", "stale", "unverifiable")):
                 with self.subTest(scenario=scenario):
                     demo.submit(day, scenario)

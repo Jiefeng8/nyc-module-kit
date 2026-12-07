@@ -4,9 +4,9 @@
 `nyc-pdf.Dockerfile` adds DejaVu Sans for English and Spanish and Noto Sans CJK
 for simplified and traditional Chinese. Both pin the official Linux amd64
 Python 3.12.16 image by digest. The PDF build checks the Debian font downloads
-against published SHA-256 hashes and keeps the license files. The current
-packet renderer and approved copy support English. Installing the fonts makes
-them available for future multilingual rendering and content review.
+against published SHA-256 hashes and keeps the license files. See
+[localized PDF setup](../TRACK_B_VALIDATION.md#localized-pdfs) for the host
+dependency, Windows font location, and translation review requirements.
 
 The templates run jobs as `deadlines` (UID 10001) and check that Python's
 resource limits and writable `/tmp` are available. They copy no build-context

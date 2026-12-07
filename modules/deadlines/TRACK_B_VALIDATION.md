@@ -24,9 +24,12 @@ against the approved digest and verify termination in the E2B inventory.
 Install the optional host extractor with
 `python -m pip install -r modules/deadlines/pdf-requirements.txt`. Use the
 exact font files from the [template definitions](e2b_templates/SETUP.md).
-On Debian the standard font paths work automatically. On other hosts set
-`NYC_DEADLINES_PDF_FONT_DIR` to the directory containing `DejaVuSans.ttf` and
-`NotoSansCJK-Regular.ttc` extracted from the pinned Debian packages. Keep
+On Windows, install the dependency in the Python environment that starts the
+demo. Store `DejaVuSans.ttf` and `NotoSansCJK-Regular.ttc` in
+`%LOCALAPPDATA%\nyc-module-kit\deadlines\pdf-fonts` so they remain available
+after a restart. On Debian the standard font paths work automatically. Use
+`NYC_DEADLINES_PDF_FONT_DIR` to override the directory on either platform.
+Extract the files from the pinned Debian packages and keep
 their license files. The host checks both digests and uploads only the
 selected glyph outlines and projected text. The worker embeds the Type 3
 subsets and Unicode mappings without adding packages to the template.
