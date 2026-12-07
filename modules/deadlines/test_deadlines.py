@@ -1501,7 +1501,7 @@ class OvernightNeverDefaultTests(unittest.TestCase):
         # An API row, a different user, and an older missed date cannot supply this notice.
         row["default_notice_delivered_on"] = "2027-01-01"
         for untrusted in (
-            None, {key: {**notice, "source": "user:other-user"}},
+            {}, {key: {**notice, "source": "user:other-user"}},
             {key: {**notice, "missed_hearing_on": "2026-12-30"}},
             {key: {**notice, "default_notice_delivered_on": "2026-12-29"}},
         ):
@@ -1518,7 +1518,7 @@ class OvernightNeverDefaultTests(unittest.TestCase):
 
     def test_confirmed_default_without_notice_has_a_deduplicated_non_deadline_alert(self):
         row, _ = self.default_inputs()
-        self.run_default(row)
+        self.run_default(row, {})
         watches = [self.watch]
         events = playbooks.reserve_missed_hearing_notifications(watches, now=self.now)
         self.assertEqual(len(events), 1)
@@ -1527,14 +1527,14 @@ class OvernightNeverDefaultTests(unittest.TestCase):
         self.assertNotIn("due_on", event["payload"])
         self.assertNotIn(row["ticket_number"], json.dumps(event))
         self.assertTrue(playbooks.dispatch_deadline_event(event, watches, now=self.now, accept=lambda _: True))
-        self.run_default(row, now="2027-01-01T12:01:00Z")
+        self.run_default(row, {}, now="2027-01-01T12:01:00Z")
         self.assertEqual(playbooks.reserve_missed_hearing_notifications(watches, now="2027-01-01T12:01:00Z"), [])
 
     def test_pending_notice_alert_respects_consent_and_is_retired_by_resolved_notice(self):
         row, notices = self.default_inputs()
         watches = [self.watch]
         reserve = playbooks.reserve_missed_hearing_notifications
-        self.run_default(row)
+        self.run_default(row, {})
         self.assertEqual(reserve([], now=self.now), [])
         event, = reserve(watches, now=self.now)
         self.assertFalse(playbooks.dispatch_deadline_event(event, [], now=self.now, accept=self.fail))
@@ -1551,7 +1551,7 @@ class OvernightNeverDefaultTests(unittest.TestCase):
         row, _ = self.default_inputs()
         watches = [self.watch]
         reserve = playbooks.reserve_missed_hearing_notifications
-        self.run_default(row)
+        self.run_default(row, {})
         self.assertEqual(reserve(watches, now="2027-01-03T12:01:00Z"), [])
         later = "2027-01-01T12:01:00Z"
         self.run_checks(now=later)
@@ -1560,6 +1560,35 @@ class OvernightNeverDefaultTests(unittest.TestCase):
         self.replay(complete, watches, now=later)
         self.assertFalse(playbooks.dispatch_deadline_event(event, watches, now=later, accept=self.fail))
         self.assertEqual(reserve(watches, now=later), [])
+
+    def test_unavailable_notice_feed_does_not_refresh_or_withdraw_old_deadline(self):
+        row, notices = self.default_inputs()
+        watches = [self.watch]
+        owner = self.watch["owner"]
+        absent = self.run_default(row)
+        self.assertEqual(absent, {"status": "ok", "changes": [], "notice_snapshot_status": "unavailable"})
+        self.assertEqual(playbooks.reserve_missed_hearing_notifications(watches, now=self.now), [])
+        initial, = self.run_default(row, notices)["changes"]
+        later = "2027-01-01T12:01:00Z"
+        self.assertEqual(self.run_default(row, now=later), absent)
+        self.assertEqual(playbooks.deadlines_for(owner, watches=watches, now=later)["answer"], [initial["deadline"]])
+        expired = "2027-01-03T12:01:00Z"
+        self.assertEqual(self.run_default(row, now=expired), absent)
+        self.assertEqual(playbooks.deadlines_for(owner, watches=watches, now=expired)["status"], "stale")
+        self.assertEqual(playbooks.reserve_missed_hearing_notifications(watches, now=expired), [])
+        withdrawn = self.run_default(row, {}, now=expired)
+        self.assertEqual(withdrawn["changes"][0]["change"], "needs_review")
+        alert, = playbooks.reserve_missed_hearing_notifications(watches, now=expired)
+        self.assertEqual(alert["kind"], "default_notice_missing")
+
+    def test_unavailable_notice_feed_does_not_preserve_a_superseded_default(self):
+        row, notices = self.default_inputs()
+        self.run_default(row, notices)
+        later = "2027-01-02T12:00:00Z"
+        result = self.run_default({**row, "hearing_date": "2027-01-01"}, now=later)
+        self.assertEqual(result["notice_snapshot_status"], "unavailable")
+        self.assertEqual(result["changes"][0]["reason"], "notice_snapshot_unavailable")
+        self.assertEqual(playbooks.reserve_missed_hearing_notifications([self.watch], now=later), [])
 
     def test_spoofed_public_preview_cannot_replace_a_trusted_deadline(self):
         item, = self.run_checks(self.row)

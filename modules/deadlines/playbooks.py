@@ -710,7 +710,7 @@ def _set_default_notice_alert(connection, key, stamp, consent_at, hearing_on, *,
 
 
 def _withhold_deadline(connection, user_id, key_hash, observed, *, bbl, consent_at, changes,
-                       reason, change="needs_review", alert_hearing=None):
+                       reason, change="needs_review", alert_hearing=None, preserve_missed_on=None):
     stamp = observed.isoformat(timespec="microseconds")
     key = (user_id, key_hash, bbl)
     visible = connection.execute(
@@ -721,6 +721,22 @@ def _withhold_deadline(connection, user_id, key_hash, observed, *, bbl, consent_
                            AND w.observed_at >= d.observed_at)""",
         (*key, consent_at, stamp),
     ).fetchone()
+    prior = json.loads(visible[0]) if visible else None
+    if preserve_missed_on is not None:
+        # An unavailable notice feed is not a withdrawal. It cannot refresh
+        # a notice-backed deadline, but an OATH revision can still retire it.
+        obsolete_deadline = prior and (
+            prior["playbook_id"] != MISSED_HEARING
+            or prior["source_fact"]["value"].get("missed_hearing_on") != preserve_missed_on
+        )
+        obsolete_alert = connection.execute(
+            """SELECT 1 FROM watch_default_notice_alerts
+               WHERE user_id = ? AND key_hash = ? AND bbl = ? AND consent_at = ?
+               AND observed_at <= ? AND hearing_on <> ?""",
+            (*key, consent_at, stamp, preserve_missed_on),
+        ).fetchone()
+        if not obsolete_deadline and not obsolete_alert:
+            return False
     cursor = connection.execute(
         """INSERT INTO withheld_watch_deadlines
            SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (
@@ -734,8 +750,7 @@ def _withhold_deadline(connection, user_id, key_hash, observed, *, bbl, consent_
         if visible and visible[1] == stamp:
             alert_hearing = None
         _set_default_notice_alert(connection, key, stamp, consent_at, alert_hearing, fence=True)
-    if cursor.rowcount and visible:
-        prior = json.loads(visible[0])
+    if cursor.rowcount and prior:
         _invalidate_deadline_lease(connection, prior, stamp)
         if changes is not None:
             changes.append({"change": change, "deadline_id": prior["deadline_id"], "user_id": user_id,
@@ -764,6 +779,7 @@ def _overnight(connection, snapshot, watches, now, key_secret, default_notices=N
 
     changes = []
     unknown_defaults = []
+    notice_snapshot_unavailable = False
     today = _ny_day(clock)
     if today is None:
         return {"status": "unusable_clock", "changes": []}
@@ -839,7 +855,13 @@ def _overnight(connection, snapshot, watches, now, key_secret, default_notices=N
                     "hearing_status": status, "hearing_result": result,
                 }
                 if missed:
-                    notice = (default_notices or {}).get((user_id, key_hash))
+                    if default_notices is None:
+                        notice_snapshot_unavailable = True
+                        _withhold_deadline(connection, user_id, key_hash, observed, bbl=bbl, consent_at=consent_at,
+                                           changes=changes, reason="notice_snapshot_unavailable",
+                                           preserve_missed_on=hearing_on.isoformat())
+                        continue
+                    notice = default_notices.get((user_id, key_hash))
                     if (
                         isinstance(notice, dict) and notice.get("source") == f"user:{user_id}"
                         and parse_sane_date(notice.get("missed_hearing_on"), today=today) == hearing_on
@@ -882,6 +904,8 @@ def _overnight(connection, snapshot, watches, now, key_secret, default_notices=N
     result = {"status": "ok", "changes": changes}
     if unknown_defaults:
         result["unknown_defaults"] = unknown_defaults
+    if notice_snapshot_unavailable:
+        result["notice_snapshot_status"] = "unavailable"
     return result
 
 
@@ -890,6 +914,16 @@ def run_overnight_checks(snapshot, watches, *, now: str, key_secret: bytes, defa
 
     Watches must be resolved to individual user owners by the caller. Snapshot
     tickets must be comparable across runs. The secret stays outside SQLite.
+
+    Supply the full current set of authorized notices for the watched scope
+    on each run. A mapping is a replacement snapshot, not a patch: an omitted
+    key (or a key explicitly set to None) clears previous notice evidence.
+    Use {} only when the trusted source confirms there are no current notices.
+    Use default_notices=None or omit the argument if the notice source is
+    unavailable. A still-matching stored deadline or alert then keeps its
+    existing freshness limit; no new notice-based deadline or alert is made.
+    The result reports notice_snapshot_status="unavailable" if this affects
+    a confirmed default. Changed or conflicting OATH evidence still withholds.
 
     Only pass default_notices from a trusted notice source, keyed by
     (user_id, summons key_hash). Each entry identifies the source as

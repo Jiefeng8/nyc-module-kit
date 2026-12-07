@@ -89,9 +89,23 @@ transport error, dataset-wide row limit, normalization collision, or source
 publication change rejects the snapshot. The recorder or scheduler should
 surface those failures and partial coverage. A date filter is pending an
 explicit coverage contract because filtering can hide conflicting revisions.
+An `invalid_page` result discards the entire lot, including valid rows from
+its other pages. This avoids acting on an incomplete picture of conflicting
+tickets, at the cost of suppressing new findings for that lot when one row is
+bad. Other lots remain usable. Existing lot deadlines age out normally.
 `quality.building_row_limit_reached` counts still-authorized capped lots.
 The optional `NYC_OPEN_DATA_APP_TOKEN` is read from the environment and sent
 only as a header to the official endpoints.
+
+Provide `default_notices` as the full current mapping for the authorized
+watched scope on each run. In a supplied mapping, omitting a previously known
+key or setting it to `None` withdraws its evidence. Use `{}` only after a
+successful lookup that confirms no current notices. Omit the argument or
+pass `None` when the lookup is unavailable. A stored deadline for the same
+confirmed default keeps its original freshness limit. No new notice deadline
+or missing-notice alert is queued from the unavailable input, and revised or
+conflicting OATH evidence can still withhold an obsolete deadline. The runner
+returns `notice_snapshot_status: "unavailable"` when this affects a default.
 
 ## Deadline state and delivery guarantees
 
@@ -137,6 +151,14 @@ references, and verify outstanding leases and withdrawal fences. Existing
 aliases cannot be reversed. Confirm that an authorized source can supply
 the original identifiers or a trusted mapping before planning migration.
 
+`operational_ticket_alias` hashes case-sensitive ticket text. When matching
+user input to a known canonical uppercase OATH record, preserve leading
+zeros, trim outer whitespace, remove only the supported 4-3-3 ASCII spaces,
+and uppercase the ASCII suffix before hashing with the collector key. Do not
+remove arbitrary punctuation or normalize existing protected identifiers.
+Where an older protected key was minted from a different source spelling,
+resolve it using that exact spelling or a trusted mapping.
+
 ### Remaining integration limits
 
 - Assign an owner for the reviewed legal-holiday calendar and its coverage.
@@ -172,6 +194,9 @@ separate integration target.
 | Raw and protected scheme mismatches | Fixed | Known mismatches have an explicit error. Hosts must declare the scheme for protected data because different protected formats can look alike. |
 | Multiple identifier schemes and secret rotation | Deferred with reason | Existing formats and secrets remain stable. Rotating without a consent-scoped migration risks lost deadlines and duplicate or suppressed notices. See Identifier lifecycle. |
 | Older inactive record overrides a newer grant | Fixed | A later valid grant wins. Equal-time, unorderable, and recorded withdrawals remain fail-closed. |
+| Latest review: omitted notice input can resemble a withdrawal | Fixed | `None` means the feed is unavailable, while a supplied mapping replaces the whole authorized notice set. Regressions cover withdrawal, freshness, and superseding OATH evidence. |
+| Latest review: canonical spelling before operational hashing | Fixed | See Identifier lifecycle. The existing case-sensitive alias scheme and protected keys remain unchanged. |
+| Latest review: a malformed row can suppress a whole lot | Deferred with reason | `invalid_page` isolates the lot. Publishing only its readable rows could hide conflicting rows for the same ticket. |
 | Operational collection with no consenting owner | Fixed | Empty owner sets are excluded before fetching. The recorder rechecks both consent and publisher revision before returning. |
 | Repeat defaults on one summons | Fixed | Existing deduplication matches the specification's once-per-summons deadline card. The regression checks the second default does not create a duplicate. Changing that contract requires a product decision. |
 | Building watchers may not be respondents | Requires coordination | Agree on audience and role validation before exposing person-specific guidance. The building watch alone proves no respondent relationship. |
