@@ -13,6 +13,7 @@ import cards_render
 from ledger import SQLiteLedger
 import packets
 import playbooks
+import replay
 import service
 
 
@@ -32,26 +33,42 @@ class Demo:
         self.ledger = ledger
         fixture = Path(__file__).with_name("fixtures") / "oath_sample.json"
         self.fixture = json.loads(fixture.read_text(encoding="utf-8"))
-        self.report = next(case["report"] for case in self.fixture["cases"] if case["fixture_id"] == "sample_verified_1")
+        self.cases = {case["fixture_id"]: case for case in self.fixture["cases"]}
+        self.report = self.cases["sample_verified_1"]["report"]
+        self.inputs = self.fixture
+        self.scenario = "recorded"
         self.token = secrets.token_urlsafe(32)
         self.verification = None
         self.hearing = None
         self.actions = {}
 
     def submit(self, day, scenario="recorded"):
-        report = {**self.report, "claim": {**self.report["claim"], "hearing_date": day}}
-        inputs = dict(self.fixture)
+        case_id = "reschedule_new_date_after_change" if scenario == "rescheduled" else "sample_verified_1"
+        case = self.cases[case_id]
+        inputs = replay._replay_inputs(self.fixture, case)
+        claim = case["report"]["claim"]
+        day = day or claim["hearing_date"]
+        report = {**case["report"], "claim": {**claim, "hearing_date": day}}
         if scenario == "missing":
             # Deliberately use an empty saved selection for the same claim.
             inputs["oath_rows"] = []
         elif scenario == "stale":
             inputs["now"] = (datetime.fromisoformat(inputs["now"]) + timedelta(days=3)).isoformat()
-        elif scenario != "recorded":
+        elif scenario == "urgent":
+            # Advance the simulated publication and clock, not the real one.
+            inputs["as_of"] = "2027-01-17T11:00:00Z"
+            inputs["now"] = "2027-01-17T12:00:00Z"
+        elif scenario not in ("recorded", "rescheduled"):
             raise ValueError("Unknown replay scenario.")
+        self.report, self.inputs, self.scenario = report, inputs, scenario
         self.verification = service.verify_summons(report, inputs)
         if self.verification["result"] == "verified":
-            self.hearing = playbooks.hearing_plan(day, today=datetime.fromisoformat(self.fixture["now"]).date())
-            self.hearing["summons_masked"] = cards_render.mask_summons_number(report["claim"]["summons_number"])
+            self.hearing = playbooks.hearing_plan(day, today=datetime.fromisoformat(inputs["now"]).date())
+            subject = report["subject_key"]
+            ticket = claim.get("summons_number")
+            if ticket is None and subject["type"] == "summons_number":
+                ticket = subject["value"]
+            self.hearing["summons_masked"] = cards_render.mask_summons_number(ticket)
         else:
             self.hearing = None
         self.actions.clear()
@@ -75,7 +92,7 @@ class Demo:
     def resolve_hearing_evidence(self, owner, _requested):
         if owner != DEMO_USER or not self.hearing or self.verification["result"] != "verified":
             return None, None
-        return [{"source": self.verification["sources"][0]["dataset_id"], "fetched_at": self.fixture["as_of"],
+        return [{"source": self.verification["sources"][0]["dataset_id"], "fetched_at": self.inputs["as_of"],
                  "value": self.hearing, "replayed": True}], None
 
     def action(self, kind):
@@ -88,12 +105,13 @@ class Demo:
                 f'<button class="btn btn-primary">{label}</button></form>')
 
     def page(self):
-        day = escape(self.report["claim"]["hearing_date"])
         parts = ['<h1>Deadlines &amp; Licences</h1><p>Synthetic replay · local calendar and PDF</p>',
                  '<h2>Summons report</h2>', self.form("submit", "Submit synthetic report", (
-                     f'<label>Claimed hearing date <input name="day" type="date" value="{day}" required></label>'
+                     '<label>Override claimed hearing date <input name="day" type="date"></label>'
                      '<label>Replay evidence <select name="scenario"><option value="recorded">Recorded fixture</option>'
                      '<option value="missing">No matching row</option><option value="stale">Stale fixture</option>'
+                     '<option value="urgent">Urgent hearing simulation</option>'
+                     '<option value="rescheduled">Recorded reschedule</option>'
                      '</select></label>'))]
         if self.verification:
             parts += [f'<h2>Verification · {escape(self.verification["result"])}</h2>',
@@ -102,9 +120,11 @@ class Demo:
                 parts.append(f'<p>Fixture citation: {escape(source["name"])} · {escape(source["row_ref"])} · '
                              f'{escape(source["as_of"])}. <a href="{SOURCE_URL}">NYC Open Data reference</a></p>')
         if self.hearing:
+            if self.scenario == "urgent":
+                parts.append("<p>Simulated clock: the preparation target has passed and the hearing is still ahead.</p>")
             hearing_card = card_content(cards_render.render_hearing_html(
-                [self.hearing], replayed=True, as_of=self.fixture["as_of"],
-                now=datetime.fromisoformat(self.fixture["now"])))
+                [self.hearing], replayed=True, as_of=self.inputs["as_of"],
+                now=datetime.fromisoformat(self.inputs["now"])))
             # Keep the simulation aligned with the reviewed rule while Track A
             # coordinates the wording in the shared hearing card.
             parts.append(hearing_card.replace(
@@ -121,6 +141,10 @@ class Demo:
                     parts.append(self.form(f"approve-{kind}", f"Approve {label}",
                                            f'<input type="hidden" name="action" value="{escape(action["action_id"])}">'
                                            f'<input type="hidden" name="hash" value="{escape(action["plan_hash"])}">'))
+                    if kind == "reminder":
+                        parts.append(self.form("reject-reminder", "Reject hearing reminder",
+                                               f'<input type="hidden" name="action" value="{escape(action["action_id"])}">'
+                                               f'<input type="hidden" name="hash" value="{escape(action["plan_hash"])}">'))
                 else:
                     parts.append(f'<p>{label.capitalize()}: {escape(action["status"])}.</p>')
                     receipt = action["receipt"] or {}
@@ -160,7 +184,7 @@ def handler_for(demo):
                 try:
                     pdf = packets.approved_packet_pdf(
                         demo.actions["checklist"], user_id=DEMO_USER, ledger=demo.ledger,
-                        resolve_hearing_evidence=demo.resolve_hearing_evidence, now=demo.fixture["now"],
+                        resolve_hearing_evidence=demo.resolve_hearing_evidence, now=demo.inputs["now"],
                     )
                 except (PermissionError, ValueError):
                     return self.reply(403, b"Approve the checklist before opening it.")
@@ -180,11 +204,12 @@ def handler_for(demo):
                     demo.submit(fields.get("day", [""])[0], fields.get("scenario", ["recorded"])[0])
                 elif command in ("reminder", "checklist"):
                     demo.propose(command)
-                elif command in ("approve-reminder", "approve-checklist"):
-                    action_id = demo.actions[command.removeprefix("approve-")]
+                elif command in ("approve-reminder", "approve-checklist", "reject-reminder"):
+                    choice, kind = command.split("-", 1)
+                    action_id = demo.actions[kind]
                     if fields["action"][0] != action_id:
                         return self.reply(409, b"The preview changed. Return to the demo and review the new action.")
-                    demo.ledger.decide(action_id, "approve", plan_hash=fields["hash"][0], user_id=DEMO_USER)
+                    demo.ledger.decide(action_id, choice, plan_hash=fields["hash"][0], user_id=DEMO_USER)
                 elif command == "undo-reminder":
                     if fields["action"][0] != demo.actions["reminder"]:
                         return self.reply(409, b"The reminder changed. Return to the demo and review it.")

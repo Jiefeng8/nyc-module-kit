@@ -8,6 +8,23 @@ from ledger import SQLiteLedger
 
 
 class DemoTests(unittest.TestCase):
+    def test_urgent_and_rescheduled_scenarios_use_their_replay_clocks(self):
+        with closing(SQLiteLedger()) as ledger:
+            demo = Demo(ledger)
+            demo.submit("", "urgent")
+            self.assertEqual(demo.verification["result"], "verified")
+            self.assertIn("preparation target has passed", demo.page())
+            self.assertEqual(demo.hearing["prep_by"], "2027-01-12")
+            demo.propose("reminder")
+            pending = demo.action("reminder")
+            self.assertIn("Reject hearing reminder", demo.page())
+            ledger.decide(pending["action_id"], "reject", plan_hash=pending["plan_hash"], user_id=DEMO_USER)
+            self.assertEqual(demo.action("reminder")["status"], "rejected")
+            self.assertFalse(ledger.executor_registry.calendar_events)
+            demo.submit("", "rescheduled")
+            self.assertEqual(demo.verification["result"], "verified")
+            self.assertEqual((demo.hearing["hearing_on"], demo.hearing["prep_by"]), ("2027-01-24", "2027-01-17"))
+
     def test_replay_scenarios_do_not_propose_without_verified_evidence(self):
         with closing(SQLiteLedger()) as ledger:
             demo = Demo(ledger)
