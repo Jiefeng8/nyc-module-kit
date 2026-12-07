@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
+  <title>OATH Hearing Countdown</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --border: #d1d5db;
+      --text: #111827;
+      --muted: #4b5563;
+      --primary: #1d4ed8;
+      --primary-text: #ffffff;
+      --warn-bg: #fffbeb;
+      --warn-border: #f59e0b;
+      --warn-text: #92400e;
+      --replay-bg: #e0e7ff;
+      --replay-text: #1e40af;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 14px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.45;
+    }
+    .card {
+      max-width: 640px;
+      margin: 0 auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .notice {
+      font-size: 12px;
+      color: var(--muted);
+      margin: 0 0 4px 0;
+    }
+    .meta {
+      font-size: 12px;
+      color: var(--muted);
+      margin: 0 0 10px 0;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      margin-right: 6px;
+    }
+    .badge-replayed {
+      background: var(--replay-bg);
+      color: var(--replay-text);
+    }
+    .badge-stale {
+      background: var(--warn-bg);
+      color: var(--warn-text);
+      border: 1px solid var(--warn-border);
+    }
+    .warn-box {
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      color: var(--warn-text);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 13px;
+      margin: 8px 0 12px 0;
+    }
+    .item {
+      border-top: 1px solid #e5e7eb;
+      padding: 12px 0;
+    }
+    .field {
+      margin: 3px 0;
+      font-size: 14px;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 13px;
+      font-weight: 500;
+    }
+    button.primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--primary-text);
+    }
+    .missed-notice {
+      font-size: 12px;
+      color: var(--muted);
+      margin: 10px 0 0 0;
+    }
+    .status-banner {
+      margin-top: 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <main class="card" id="app">
+    <p class="notice" id="notice">Unofficial summary of public records</p>
+    <p class="meta">
+      <span id="badges"></span>
+      <span id="source-meta">Source: OATH Hearings Division (jz4z-kudi) &middot; as of UNKNOWN</span>
+    </p>
+    <div id="stale-warning" class="warn-box" hidden>
+      OATH data is more than 2 days old or missing a freshness timestamp. Verify on OATH before acting.
+    </div>
+    <div id="items"></div>
+    <p class="missed-notice" id="missed-notice">
+      You may be able to ask for a new hearing within 75 days of the missed date. OATH decides.
+    </p>
+    <div class="actions" id="card-actions">
+      <button type="button" class="primary" id="btn-reminder">Add reminder</button>
+      <button type="button" id="btn-checklist">Get checklist</button>
+    </div>
+    <p class="status-banner" id="status-msg"></p>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var DROP_NAME_FIELDS = {
+        respondent_last_name: true,
+        respondent_name: true,
+        applicant_name: true,
+        legalname: true
+      };
+
+      var rpcSeq = 1;
+      var currentItems = [];
+      var currentUserId = "";
+      var MAX_AGE_MS = 48 * 60 * 60 * 1000;
+
+      function setStatus(text) {
+        var el = document.getElementById("status-msg");
+        if (el) {
+          el.textContent = text || "";
+        }
+      }
+
+      function maskSummons(raw) {
+        if (raw === null || raw === undefined) {
+          return "UNKNOWN";
+        }
+        var s = String(raw).trim();
+        if (!s) {
+          return "UNKNOWN";
+        }
+        if (s.length <= 4) {
+          return "*".repeat(s.length);
+        }
+        return "*".repeat(s.length - 4) + s.slice(-4);
+      }
+
+      function redactNames(obj) {
+        if (Array.isArray(obj)) {
+          return obj.map(redactNames);
+        }
+        if (obj && typeof obj === "object") {
+          var out = {};
+          var keys = Object.keys(obj);
+          for (var i = 0; i < keys.length; i++) {
+            var k = keys[i];
+            if (!DROP_NAME_FIELDS[String(k).toLowerCase()]) {
+              out[k] = redactNames(obj[k]);
+            }
+          }
+          return out;
+        }
+        return obj;
+      }
+
+      function isOathStale(asOf, nowIso) {
+        if (!asOf || typeof asOf !== "string") {
+          return true;
+        }
+        var raw = asOf.trim();
+        if (!raw || raw.toUpperCase() === "UNKNOWN") {
+          return true;
+        }
+        var parsed = Date.parse(raw);
+        if (Number.isNaN(parsed)) {
+          return true;
+        }
+        var ref = nowIso ? Date.parse(nowIso) : Date.now();
+        if (Number.isNaN(ref)) {
+          ref = Date.now();
+        }
+        return (ref - parsed) > MAX_AGE_MS;
+      }
+
+      function extractSummons(item) {
+        if (!item || typeof item !== "object") {
+          return "UNKNOWN";
+        }
+        if (item.summons_masked) {
+          return String(item.summons_masked);
+        }
+        if (item.summons_number) {
+          return maskSummons(item.summons_number);
+        }
+        if (item.ticket_number) {
+          return maskSummons(item.ticket_number);
+        }
+        if (item.source_fact && typeof item.source_fact === "object") {
+          if (item.source_fact.summons_number) {
+            return maskSummons(item.source_fact.summons_number);
+          }
+          if (item.source_fact.ticket_number) {
+            return maskSummons(item.source_fact.ticket_number);
+          }
+        }
+        return "UNKNOWN";
+      }
+
+      function postRpc(method, params) {
+        var payload = {
+          jsonrpc: "2.0",
+          id: rpcSeq++,
+          method: method,
+          params: params || {}
+        };
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage(payload, "*");
+        }
+        if (window.openai && typeof window.openai.callTool === "function" && method === "tools/call") {
+          window.openai.callTool(params.name, params.arguments || {});
+        }
+      }
+
+      function callTool(name, args) {
+        postRpc("tools/call", { name: name, arguments: args });
+      }
+
+      function appendField(parent, label, value) {
+        var div = document.createElement("div");
+        div.className = "field";
+        var strong = document.createElement("strong");
+        strong.textContent = label + ": ";
+        var span = document.createElement("span");
+        span.textContent = value;
+        div.appendChild(strong);
+        div.appendChild(span);
+        parent.appendChild(div);
+      }
+
+      function renderHearings(rawData) {
+        var data = rawData || {};
+        var asOf = data.as_of ? String(data.as_of) : "UNKNOWN";
+        var nowIso = data.now ? String(data.now) : "";
+        var replayed = Boolean(data.replayed === true);
+        if (data.user_id) {
+          currentUserId = String(data.user_id);
+        }
+
+        var rawItems = [];
+        if (Array.isArray(data)) {
+          rawItems = data;
+        } else if (Array.isArray(data.deadlines)) {
+          rawItems = data.deadlines;
+        } else if (data.answer && Array.isArray(data.answer)) {
+          rawItems = data.answer;
+        } else if (data.answer && Array.isArray(data.answer.deadlines)) {
+          rawItems = data.answer.deadlines;
+        } else if (data.hearing_on || data.due_on || data.prep_by || data.summons_number) {
+          rawItems = [data];
+        }
+
+        currentItems = [];
+        for (var i = 0; i < rawItems.length; i++) {
+          if (rawItems[i] && typeof rawItems[i] === "object") {
+            if (rawItems[i].replayed === true) {
+              replayed = true;
+            }
+            currentItems.push(redactNames(rawItems[i]));
+          }
+        }
+
+        document.getElementById("notice").textContent = "Unofficial summary of public records";
+        document.getElementById("source-meta").textContent =
+          "Source: OATH Hearings Division (jz4z-kudi) \u00b7 as of " + asOf;
+        document.getElementById("missed-notice").textContent =
+          "You may be able to ask for a new hearing within 75 days of the missed date. OATH decides.";
+
+        var stale = data.status === "stale" || isOathStale(asOf, nowIso);
+        var badgesEl = document.getElementById("badges");
+        while (badgesEl.firstChild) {
+          badgesEl.removeChild(badgesEl.firstChild);
+        }
+        if (replayed) {
+          var replayBadge = document.createElement("span");
+          replayBadge.className = "badge badge-replayed";
+          replayBadge.textContent = "replayed";
+          badgesEl.appendChild(replayBadge);
+        }
+        if (stale) {
+          var staleBadge = document.createElement("span");
+          staleBadge.className = "badge badge-stale";
+          staleBadge.textContent = "stale";
+          badgesEl.appendChild(staleBadge);
+        }
+
+        var warnEl = document.getElementById("stale-warning");
+        warnEl.hidden = !stale;
+
+        var itemsEl = document.getElementById("items");
+        while (itemsEl.firstChild) {
+          itemsEl.removeChild(itemsEl.firstChild);
+        }
+
+        if (currentItems.length === 0) {
+          var emptyRow = document.createElement("div");
+          emptyRow.className = "item";
+          appendField(emptyRow, "Summons", "UNKNOWN");
+          appendField(emptyRow, "Hearing date", "UNKNOWN");
+          appendField(emptyRow, "Prepare by", "UNKNOWN");
+          itemsEl.appendChild(emptyRow);
+          return;
+        }
+
+        for (var j = 0; j < currentItems.length; j++) {
+          var item = currentItems[j];
+          if (item.user_id && !currentUserId) {
+            currentUserId = String(item.user_id);
+          }
+          var row = document.createElement("div");
+          row.className = "item";
+          appendField(row, "Summons", extractSummons(item));
+          appendField(row, "Hearing date", String(item.hearing_on || item.due_on || "UNKNOWN"));
+          appendField(row, "Prepare by", String(item.prep_by || "UNKNOWN"));
+          itemsEl.appendChild(row);
+        }
+      }
+
+      document.getElementById("btn-reminder").addEventListener("click", function () {
+        var first = currentItems[0] || {};
+        var hearingDate = String(first.hearing_on || first.due_on || "UNKNOWN");
+        var masked = extractSummons(first);
+        callTool("propose_action", {
+          user_id: currentUserId || undefined,
+          type: "calendar.create_event",
+          tier: "A",
+          payload: {
+            kind: "hearing_reminder",
+            hearing_on: hearingDate,
+            prep_by: first.prep_by || "UNKNOWN",
+            summons_masked: masked
+          },
+          preview: "Add OATH hearing reminder for summons " + masked + " on " + hearingDate
+        });
+        setStatus("Proposed Level-1 hearing reminder.");
+      });
+
+      document.getElementById("btn-checklist").addEventListener("click", function () {
+        var first = currentItems[0] || {};
+        callTool("render_packet", {
+          kind: "hearing_checklist",
+          facts: [
+            {
+              kind: "oath_hearing",
+              source: "jz4z-kudi",
+              value: {
+                hearing_on: first.hearing_on || first.due_on || "UNKNOWN",
+                prep_by: first.prep_by || "UNKNOWN",
+                summons_masked: extractSummons(first)
+              }
+            }
+          ],
+          user_id: currentUserId || undefined
+        });
+        setStatus("Requested hearing checklist packet.");
+      });
+
+      window.renderCard = renderHearings;
+
+      window.addEventListener("message", function (event) {
+        var msg = event && event.data;
+        if (!msg || typeof msg !== "object") {
+          return;
+        }
+        if (msg.method === "ui/notifications/tool-result" && msg.params) {
+          var payload = msg.params.structuredContent || msg.params.result || msg.params;
+          renderHearings(payload);
+          return;
+        }
+        if (msg.deadlines || msg.answer || msg.hearing_on || msg.due_on || Array.isArray(msg)) {
+          renderHearings(msg);
+        }
+      });
+
+      if (window.__CARD_DATA__) {
+        renderHearings(window.__CARD_DATA__);
+      } else if (window.openai && window.openai.toolOutput) {
+        renderHearings(window.openai.toolOutput);
+      } else {
+        renderHearings({ deadlines: [], as_of: "UNKNOWN" });
+      }
+
+      postRpc("ui/initialize", { card: "deadlines/hearing" });
+    })();
+  </script>
+</body>
+</html>

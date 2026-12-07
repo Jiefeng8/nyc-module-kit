@@ -12,6 +12,10 @@ Checks NYC OATH hearing summonses against official records, calculates hearing d
 | `schemas.py` | Data shapes shared across files (matches `plan/SHARED.md`) | Shared |
 | `manifest.json` | Tells the platform what tools, checks, and data sources we own | Shared |
 | `ledger.py` + `test_ledger.py` | Approval ledger: propose, preview hash, 15-min expiry, grants, Undo, kill switch | Track A |
+| `ledger_executors.py` | Ledger-only local offline executors (`cal_`, `file_`, `log_`, `draft_`, pinned `handoff.open_url`) and Undo | Track A |
+| `cards_render.py` | Stdlib card sanitization, summons masking, freshness checks, and plain-text fallbacks | Track A |
+| `cards/approval.html` + `cards/hearing.html` | Self-contained MCP App HTML cards with strict CSP and zero network calls | Track A |
+| `test_cards.py` | Tests for HTML card safety, text fallbacks, FastAPI router, and report handlers | Track A |
 | `verify_summons.py` | Pure function that checks a summons report against OATH rows | Track B |
 | `playbooks.py` | Plain-code date rules (Never Default + 75-day missed-hearing window) | Track B |
 | `packets.py` | Builds cited PDF packets (`hearing_checklist`, `heat_log`) | Track B |

@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
+  <title>Deadlines Approvals</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --border: #d1d5db;
+      --text: #111827;
+      --muted: #4b5563;
+      --primary: #1d4ed8;
+      --primary-text: #ffffff;
+      --danger: #b91c1c;
+      --done-bg: #dcfce7;
+      --done-text: #166534;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 14px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.45;
+    }
+    .card {
+      max-width: 640px;
+      margin: 0 auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .header-notice {
+      font-size: 12px;
+      color: var(--muted);
+      margin: 0 0 4px 0;
+    }
+    .freshness {
+      font-size: 12px;
+      color: var(--muted);
+      margin: 0 0 12px 0;
+    }
+    .item {
+      border-top: 1px solid #e5e7eb;
+      padding: 12px 0;
+    }
+    .item-title {
+      font-weight: 600;
+      margin: 4px 0;
+    }
+    .item-meta {
+      font-size: 12px;
+      color: var(--muted);
+      margin: 2px 0 8px 0;
+    }
+    .badge-done {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--done-bg);
+      color: var(--done-text);
+      margin-bottom: 4px;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 13px;
+      font-weight: 500;
+    }
+    button.primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--primary-text);
+    }
+    button.danger {
+      border-color: var(--danger);
+      color: var(--danger);
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .status-banner {
+      margin-top: 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <main class="card" id="app">
+    <p class="header-notice" id="notice">Unofficial summary of public records</p>
+    <p class="freshness" id="freshness">As of: UNKNOWN</p>
+    <div id="items"></div>
+    <p class="status-banner" id="status-msg"></p>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var DROP_NAME_FIELDS = {
+        respondent_last_name: true,
+        respondent_name: true,
+        applicant_name: true,
+        legalname: true
+      };
+
+      var rpcSeq = 1;
+      var cardNonces = Object.create(null);
+      var webBaseUrl = "/deadlines/approvals";
+
+      function setStatus(text) {
+        var el = document.getElementById("status-msg");
+        if (el) {
+          el.textContent = text || "";
+        }
+      }
+
+      function maskSummons(raw) {
+        if (raw === null || raw === undefined) {
+          return "UNKNOWN";
+        }
+        var s = String(raw).trim();
+        if (!s) {
+          return "UNKNOWN";
+        }
+        if (s.length <= 4) {
+          return "*".repeat(s.length);
+        }
+        return "*".repeat(s.length - 4) + s.slice(-4);
+      }
+
+      function redactNames(obj) {
+        if (Array.isArray(obj)) {
+          return obj.map(redactNames);
+        }
+        if (obj && typeof obj === "object") {
+          var out = {};
+          var keys = Object.keys(obj);
+          for (var i = 0; i < keys.length; i++) {
+            var k = keys[i];
+            if (!DROP_NAME_FIELDS[String(k).toLowerCase()]) {
+              out[k] = redactNames(obj[k]);
+            }
+          }
+          return out;
+        }
+        return obj;
+      }
+
+      function extractSummons(action) {
+        var payload = action && typeof action.payload === "object" && action.payload ? action.payload : {};
+        if (payload.summons_masked) {
+          return String(payload.summons_masked);
+        }
+        if (payload.summons_number) {
+          return maskSummons(payload.summons_number);
+        }
+        if (payload.ticket_number) {
+          return maskSummons(payload.ticket_number);
+        }
+        if (action && action.summons_number) {
+          return maskSummons(action.summons_number);
+        }
+        return "";
+      }
+
+      function isLevel1Grantable(action) {
+        var tier = String(action && action.tier ? action.tier : "").toUpperCase();
+        var payload = action && typeof action.payload === "object" && action.payload ? action.payload : {};
+        var existingGroup = action.existing_group === true || payload.existing_group === true;
+        return tier === "A" || (tier === "S" && existingGroup === true);
+      }
+
+      function isDoneForYou(action) {
+        return Boolean(
+          action &&
+          (action.kind === "done_for_you" ||
+            action.done_for_you === true ||
+            String(action.status || "").toLowerCase() === "executed")
+        );
+      }
+
+      function postRpc(method, params) {
+        var payload = {
+          jsonrpc: "2.0",
+          id: rpcSeq++,
+          method: method,
+          params: params || {}
+        };
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage(payload, "*");
+        }
+        if (window.openai && typeof window.openai.callTool === "function" && method === "tools/call") {
+          window.openai.callTool(params.name, params.arguments || {});
+        }
+      }
+
+      function openWebLink(url) {
+        postRpc("ui/open-link", { url: url });
+        if (window.openai && typeof window.openai.openExternal === "function") {
+          window.openai.openExternal({ href: url });
+        }
+      }
+
+      function callTool(name, args) {
+        postRpc("tools/call", { name: name, arguments: args });
+      }
+
+      function makeButton(label, cls, onClick) {
+        var btn = document.createElement("button");
+        btn.type = "button";
+        if (cls) {
+          btn.className = cls;
+        }
+        btn.textContent = label;
+        btn.addEventListener("click", onClick);
+        return btn;
+      }
+
+      function renderActions(rawData) {
+        var data = rawData || {};
+        if (data.web_base_url) {
+          webBaseUrl = String(data.web_base_url);
+        }
+
+        // Keep nonces in memory only; never render _meta or card_nonces in the DOM.
+        cardNonces = Object.create(null);
+        if (data._meta && data._meta.card_nonces && typeof data._meta.card_nonces === "object") {
+          var nonceKeys = Object.keys(data._meta.card_nonces);
+          for (var n = 0; n < nonceKeys.length; n++) {
+            var aid = nonceKeys[n];
+            cardNonces[aid] = String(data._meta.card_nonces[aid]);
+          }
+        }
+
+        var asOf = data.as_of ? String(data.as_of) : "UNKNOWN";
+        document.getElementById("notice").textContent = "Unofficial summary of public records";
+        document.getElementById("freshness").textContent = "As of: " + asOf;
+
+        var list = [];
+        if (Array.isArray(data)) {
+          list = data;
+        } else if (Array.isArray(data.actions)) {
+          list = data.actions;
+        } else if (data && typeof data === "object" && data.action_id) {
+          list = [data];
+        }
+
+        var container = document.getElementById("items");
+        while (container.firstChild) {
+          container.removeChild(container.firstChild);
+        }
+
+        if (list.length === 0) {
+          var empty = document.createElement("p");
+          empty.className = "item-meta";
+          empty.textContent = "No pending approvals.";
+          container.appendChild(empty);
+          return;
+        }
+
+        for (var i = 0; i < list.length; i++) {
+          var action = redactNames(list[i] || {});
+          var actionId = String(action.action_id || "");
+          var tier = String(action.tier || "UNKNOWN").toUpperCase();
+          var status = String(action.status || "proposed");
+          var preview = String(action.preview || "(no preview)");
+
+          var row = document.createElement("div");
+          row.className = "item";
+
+          if (isDoneForYou(action)) {
+            var badge = document.createElement("span");
+            badge.className = "badge-done";
+            badge.textContent = "Done for you";
+            row.appendChild(badge);
+          }
+
+          var title = document.createElement("div");
+          title.className = "item-title";
+          title.textContent = preview;
+          row.appendChild(title);
+
+          var meta = document.createElement("div");
+          meta.className = "item-meta";
+          var summons = extractSummons(action);
+          var metaText = "Tier " + tier + " \u00b7 Status: " + status;
+          if (summons) {
+            metaText += " \u00b7 Summons: " + summons;
+          }
+          meta.textContent = metaText;
+          row.appendChild(meta);
+
+          var btnRow = document.createElement("div");
+          btnRow.className = "actions";
+
+          if (isDoneForYou(action)) {
+            (function (act) {
+              btnRow.appendChild(
+                makeButton("Undo", "", function () {
+                  callTool("undo", { action_id: act.action_id });
+                  setStatus("Sent undo request for " + act.action_id + ".");
+                })
+              );
+              btnRow.appendChild(
+                makeButton("Pause these", "", function () {
+                  callTool("pause_autonomy", { user_id: act.user_id, paused: true });
+                  setStatus("Requested autonomy pause.");
+                })
+              );
+            })(action);
+          } else {
+            (function (act) {
+              var nonce = cardNonces[act.action_id] || "";
+              btnRow.appendChild(
+                makeButton("Approve", "primary", function () {
+                  callTool("card_decide", {
+                    action_id: act.action_id,
+                    choice: "approve",
+                    card_nonce: nonce,
+                    user_id: act.user_id
+                  });
+                  setStatus("Submitted single-action approval.");
+                })
+              );
+              btnRow.appendChild(
+                makeButton("Reject", "danger", function () {
+                  callTool("card_decide", {
+                    action_id: act.action_id,
+                    choice: "reject",
+                    card_nonce: nonce,
+                    user_id: act.user_id
+                  });
+                  setStatus("Submitted rejection.");
+                })
+              );
+              btnRow.appendChild(
+                makeButton("Edit", "", function () {
+                  openWebLink(webBaseUrl + "?action_id=" + encodeURIComponent(act.action_id) + "&mode=edit");
+                  setStatus("Opening web app to edit.");
+                })
+              );
+              if (isLevel1Grantable(act)) {
+                btnRow.appendChild(
+                  makeButton("Allow this kind from now on", "", function () {
+                    var grantUrl =
+                      webBaseUrl.replace(/\/approvals$/, "/grants/new") +
+                      "?action_type=" + encodeURIComponent(act.type || "") +
+                      "&tier=" + encodeURIComponent(String(act.tier || "")) +
+                      "&action_id=" + encodeURIComponent(act.action_id);
+                    openWebLink(grantUrl);
+                    setStatus("Opening standing permission form in web app.");
+                  })
+                );
+              }
+            })(action);
+          }
+
+          row.appendChild(btnRow);
+          container.appendChild(row);
+        }
+      }
+
+      window.renderCard = renderActions;
+
+      window.addEventListener("message", function (event) {
+        var msg = event && event.data;
+        if (!msg || typeof msg !== "object") {
+          return;
+        }
+        if (msg.method === "ui/notifications/tool-result" && msg.params) {
+          var payload = msg.params.structuredContent || msg.params.result || msg.params;
+          if (msg.params._meta && !payload._meta) {
+            payload = Object.assign({}, payload, { _meta: msg.params._meta });
+          }
+          renderActions(payload);
+          return;
+        }
+        if (msg.actions || msg.action_id || Array.isArray(msg)) {
+          renderActions(msg);
+        }
+      });
+
+      if (window.__CARD_DATA__) {
+        renderActions(window.__CARD_DATA__);
+      } else if (window.openai && window.openai.toolOutput) {
+        renderActions(window.openai.toolOutput);
+      } else {
+        renderActions({ actions: [], as_of: "UNKNOWN" });
+      }
+
+      postRpc("ui/initialize", { card: "deadlines/approval" });
+    })();
+  </script>
+</body>
+</html>
