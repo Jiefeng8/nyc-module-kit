@@ -1,10 +1,10 @@
 name: watch
 on:
-  # pull_request_target runs the copy of this workflow and the bot that live on main.
-  # Never check out or run pull request code here.
-  pull_request_target:
-    branches: [main]
-    types: [opened, synchronize, reopened, edited, closed, ready_for_review]
+  # Run the trusted main-branch bot after PR checks, including failed checks.
+  # Never check out PR code or consume artifacts from the triggering run.
+  workflow_run:
+    workflows: [check]
+    types: [completed]
   push:
     branches: [main]
   schedule:
