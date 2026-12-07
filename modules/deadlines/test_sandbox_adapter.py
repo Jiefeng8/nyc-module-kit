@@ -2,9 +2,11 @@
 
 from contextlib import closing
 import json
+import os
+import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import ledger
 import packets
@@ -45,8 +47,28 @@ class SandboxAdapterTests(unittest.TestCase):
             self.assertIs(call.kwargs["allow_internet_access"], False)
             self.assertEqual(call.kwargs["network"], {"allow_public_traffic": False})
         self.assertEqual(self.sandbox.kill.call_count, 2)
+        self.assertEqual({call.args[0] for call in self.sandbox.commands.run.call_args_list}, {adapter.WORKER_COMMAND})
         self.assertEqual(self.log.call_args.args[0]["exit"], "ok")
         self.assertNotIn("ledger.py", self.log.call_args.args[0]["input_hashes"])
+
+    def test_configured_factory_requires_explicit_sdk_network_controls(self):
+        create = Mock()
+
+        def old_sdk_create(*, allow_internet_access=None, **options):
+            return create(allow_internet_access=allow_internet_access, **options)
+
+        def reviewed_sdk_create(*, allow_internet_access=None, network=None, **options):
+            return create(allow_internet_access=allow_internet_access, network=network, **options)
+
+        network = {"allow_public_traffic": False}
+        sdk = SimpleNamespace(Sandbox=SimpleNamespace(create=old_sdk_create))
+        with patch.dict(sys.modules, {"e2b": sdk}), patch.dict(os.environ, {"E2B_API_KEY": "fake-test-key"}):
+            with self.assertRaisesRegex(adapter.SandboxError, "explicit network controls"):
+                adapter._configured_factory(allow_internet_access=False, network=network)
+            create.assert_not_called()
+            sdk.Sandbox.create = reviewed_sdk_create
+            adapter._configured_factory(allow_internet_access=False, network=network)
+        create.assert_called_once_with(allow_internet_access=False, network=network)
 
     def test_protected_check_projects_data_and_preserves_lot_mismatch(self):
         alias = "a" * 64
@@ -56,7 +78,9 @@ class SandboxAdapterTests(unittest.TestCase):
                "violation_location_block_no": "1234", "violation_location_lot_no": "1", "name": "UNTRUSTED_NAME"}
         inputs = {"as_of": "2026-12-07T00:00:00Z", "now": "2026-12-07T00:00:00Z", "oath_rows": [row],
                   "identifier_scheme": verify_summons.OPERATIONAL_TICKET_SCHEME}
-        self.assertEqual(self.adapter.verify(report, inputs)["result"], "verified")
+        result = self.adapter.verify(report, inputs)
+        self.assertEqual(result["result"], "verified")
+        self.assertEqual(result["sandbox_run_id"], self.log.call_args.args[0]["job_id"])
         sent = self.uploads[adapter.WORKSPACE + "/input.json"]
         for private in (alias, "UNTRUSTED_NAME", "UNTRUSTED_PRIVATE_TEXT", "3012340001", "real-host-reference"):
             self.assertNotIn(private.encode(), sent)
@@ -67,8 +91,24 @@ class SandboxAdapterTests(unittest.TestCase):
             self.adapter.verify(report, inputs)
         self.assertEqual(self.create.call_count, 2)
 
+        def wrong_report(*args, cwd, **options):
+            response = self.run_worker(*args, cwd=cwd, **options)
+            path = f"{cwd}/output"
+            value = json.loads(self.uploads[path])
+            value.update(report_id="different_report", verification_id="ver_different_report")
+            self.uploads[path] = json.dumps(value).encode()
+            return response
+
+        report["claim"]["summons_number"] = alias
+        self.sandbox.commands.run.side_effect = wrong_report
+        with self.assertRaisesRegex(adapter.SandboxError, "did not match the request"):
+            self.adapter.verify(report, inputs)
+        self.assertEqual(self.log.call_args.args[0]["exit"], "failed")
+
     def test_failed_worker_timeout_and_oversized_output_clean_up(self):
-        for error, message in ((TimeoutError("secret"), "timed out"), (OSError("private"), "unavailable")):
+        sdk_timeout = type("TimeoutException", (Exception,), {"__module__": "e2b.exceptions"})
+        for error, message in ((TimeoutError("secret"), "timed out"), (sdk_timeout("private"), "timed out"),
+                               (OSError("private"), "unavailable")):
             with self.subTest(error=type(error).__name__):
                 self.sandbox.commands.run.side_effect = error
                 with self.assertRaisesRegex(adapter.SandboxError, message):
@@ -79,7 +119,7 @@ class SandboxAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(adapter.SandboxError, "output size"):
             self.adapter.evaluate_synthetic()
         self.sandbox.files.read.assert_not_called()
-        self.assertEqual(self.sandbox.kill.call_count, 3)
+        self.assertEqual(self.sandbox.kill.call_count, 4)
 
     def test_invalid_output_and_cleanup_failure_do_not_return_a_finding(self):
         self.sandbox.files.read.side_effect = None

@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 from hashlib import sha256
+from inspect import signature
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ else:
 ROOT = Path(__file__).resolve().parent
 WORKSPACE = "/tmp/deadlines-job"
 WORKER_FILES = ("sandbox_worker.py", "pdf_render.py", "replay.py", "verify_summons.py")
+WORKER_COMMAND = "python3 -E -B sandbox_worker.py >/dev/null 2>&1"
 SAFE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
@@ -36,6 +38,9 @@ def _configured_factory(**options):
         from e2b import Sandbox
     except ImportError:
         raise SandboxError("E2B is unavailable: install the host SDK.") from None
+    parameters = signature(Sandbox.create).parameters
+    if not {"allow_internet_access", "network"} <= parameters.keys():
+        raise SandboxError("E2B is unavailable: the host SDK must support explicit network controls.")
     return Sandbox.create(**options)
 
 
@@ -54,7 +59,7 @@ class E2BDeadlines:
         self.create = create
         self.log = log
 
-    def _run(self, job, validate, *, fixture=False):
+    def _run(self, job, validate, *, fixture=False, include_run_id=False):
         payload = json.dumps(job, allow_nan=False).encode("ascii")
         if len(payload) > sandbox_worker.MAX_INPUT_BYTES:
             raise SandboxError("Sandbox input exceeds the size limit.")
@@ -96,7 +101,7 @@ class E2BDeadlines:
             sandbox.files.make_dir(WORKSPACE, request_timeout=remaining())
             for name, data in files.items():
                 sandbox.files.write(f"{WORKSPACE}/{name}", data, request_timeout=remaining())
-            result = sandbox.commands.run("python3 -E -B sandbox_worker.py", cwd=WORKSPACE,
+            result = sandbox.commands.run(WORKER_COMMAND, cwd=WORKSPACE,
                                           timeout=remaining(), request_timeout=remaining())
             if result.exit_code != 0:
                 raise SandboxError("The sandbox worker failed.")
@@ -123,10 +128,13 @@ class E2BDeadlines:
             record["exit"] = "ok"
         except SandboxError:
             raise
-        except TimeoutError:
-            record["exit"] = "timeout"
-            raise SandboxError("The sandbox job timed out.") from None
-        except Exception:
+        except Exception as error:
+            if isinstance(error, TimeoutError) or any(
+                cls.__module__ == "e2b.exceptions" and cls.__name__ == "TimeoutException"
+                for cls in type(error).__mro__
+            ):
+                record["exit"] = "timeout"
+                raise SandboxError("The sandbox job timed out.") from None
             # SDK exceptions can contain environment details or command output.
             raise SandboxError("The sandbox is unavailable or returned invalid data.") from None
         finally:
@@ -141,7 +149,7 @@ class E2BDeadlines:
             self.log(record)
         if cleanup_failed:
             raise SandboxError("The sandbox cleanup could not be confirmed.")
-        return value
+        return {**value, "sandbox_run_id": record["job_id"]} if include_run_id else value
 
     def verify_fixture(self, case_id):
         if not isinstance(case_id, str) or not SAFE_ID.fullmatch(case_id):
@@ -151,13 +159,18 @@ class E2BDeadlines:
     def verify(self, report, inputs):
         """Check host-authorized protected inputs without sending stable IDs or BBLs."""
         job = _verification_job(report, inputs)
-        result = self._run(job, _verification)
         source_refs = {"alias:" + row["ticket_number"][:12] for row in job["inputs"]["oath_rows"]}
-        if (result["report_id"] != "sandbox_report"
-            or verify_summons._parse_instant(result["ran_at"]) != verify_summons._parse_instant(job["inputs"]["now"])
-            or any(source["row_ref"] not in source_refs or source["as_of"] != job["inputs"]["as_of"]
-                   for source in result["sources"])):
-            raise SandboxError("The verification response did not match the request.")
+
+        def validate(raw):
+            result = _verification(raw)
+            if (result["report_id"] != "sandbox_report"
+                or verify_summons._parse_instant(result["ran_at"]) != verify_summons._parse_instant(job["inputs"]["now"])
+                or any(source["row_ref"] not in source_refs or source["as_of"] != job["inputs"]["as_of"]
+                       for source in result["sources"])):
+                raise SandboxError("The verification response did not match the request.")
+            return result
+
+        result = self._run(job, validate, include_run_id=True)
         report_id = report.get("report_id")
         report_id = report_id if isinstance(report_id, str) and SAFE_ID.fullmatch(report_id) else "unknown"
         return {**result, "report_id": report_id, "verification_id": f"ver_{report_id}"}
