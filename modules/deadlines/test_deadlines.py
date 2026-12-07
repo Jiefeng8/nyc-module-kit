@@ -27,68 +27,13 @@ import ledger
 import packets
 import playbooks
 import service
+from replay import REPLAY_STATES, _replay_inputs, _score_replay, evaluate_historical_replay, evaluate_synthetic_replay
 import verify_summons
 
 FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "oath_sample.json"
 SYNTHETIC_SPRING_FILING_CALENDAR = {
     "valid_from": "2027-03-15", "valid_through": "2027-04-09", "holidays": [],
 }
-REPLAY_STATES = ("verified", "contradicted", "unverifiable")
-VERIFIED_PRECISION_THRESHOLD = 0.90
-
-
-def _replay_inputs(bundle, case):
-    return {**{key: bundle[key] for key in ("oath_rows", "as_of", "now")}, **case.get("inputs", {})}
-
-
-def _score_replay(outcomes):
-    """Score expected rows versus actual columns, keeping undefined ratios explicit."""
-    matrix = {expected: dict.fromkeys(REPLAY_STATES, 0) for expected in REPLAY_STATES}
-    for expected, actual in outcomes:
-        matrix[expected][actual] += 1
-    precision, recall = {}, {}
-    for state in REPLAY_STATES:
-        correct = matrix[state][state]
-        predicted = sum(row[state] for row in matrix.values())
-        labelled = sum(matrix[state].values())
-        precision[state] = correct / predicted if predicted else None
-        recall[state] = correct / labelled if labelled else None
-    verified_precision = precision["verified"]
-    return {
-        "confusion_matrix_expected_by_actual": matrix,
-        "replay_precision": precision,
-        "replay_recall": recall,
-        "verified_precision_threshold": VERIFIED_PRECISION_THRESHOLD,
-        "verified_precision_gate_passed": (
-            verified_precision is not None and verified_precision >= VERIFIED_PRECISION_THRESHOLD
-        ),
-    }
-
-
-def evaluate_synthetic_replay(bundle):
-    """Run the labelled synthetic suite. Official history requires a separate run."""
-    if bundle.get("origin") != "synthetic":
-        raise ValueError("This evaluation harness accepts only the labelled synthetic bundle.")
-    cases = bundle["cases"]
-    ids = [case["fixture_id"] for case in cases]
-    if len(cases) < 50 or len(set(ids)) != len(cases):
-        raise ValueError("Synthetic replay requires at least 50 uniquely labelled cases.")
-    outcomes, mismatches = [], []
-    for case in cases:
-        inputs = _replay_inputs(bundle, case)
-        expected = case["expected_result"]
-        if expected not in REPLAY_STATES or verify_summons._parse_instant(inputs["now"]) is None:
-            raise ValueError(f"Invalid label or missing replay clock in {case['fixture_id']}.")
-        actual = verify_summons.verify_summons(case["report"], inputs)["result"]
-        if actual not in REPLAY_STATES:
-            raise ValueError(f"Invalid verifier state in {case['fixture_id']}.")
-        outcomes.append((expected, actual))
-        if actual != expected:
-            mismatches.append({"fixture_id": case["fixture_id"], "expected": expected, "actual": actual})
-    return {
-        "origin": "synthetic", "official_historical_replay_evaluated": False,
-        "n_cases": len(cases), **_score_replay(outcomes), "mismatches": mismatches,
-    }
 
 
 class VerifySummonsTests(unittest.TestCase):
@@ -319,6 +264,17 @@ class VerifySummonsTests(unittest.TestCase):
 
 
 class ReplayEvaluationTests(unittest.TestCase):
+    def test_historical_evaluator_rejects_synthetic_or_unobserved_inputs(self):
+        with self.assertRaisesRegex(ValueError, "official OATH history"):
+            evaluate_historical_replay(self.bundle)
+        # Exercise the provenance gate using a deliberately incomplete bundle.
+        candidate = {"origin": "official_history", "dataset_id": "jz4z-kudi", "cases": []}
+        for index in range(50):
+            candidate["cases"].append({"fixture_id": f"schema-test-{index}", "expected_result": "unverifiable",
+                                       "inputs": {"as_of": "2026-12-01T00:00:00Z", "now": "2026-12-02T00:00:00Z"}})
+        with self.assertRaisesRegex(ValueError, "provenance references"):
+            evaluate_historical_replay(candidate)
+
     def setUp(self):
         self.bundle = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
 
