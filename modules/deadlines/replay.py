@@ -119,7 +119,7 @@ def main():
                 from .playbooks import backtest_historical_lead_time
             else:
                 from playbooks import backtest_historical_lead_time
-            scores = backtest_historical_lead_time(bundle["frames"], bundle["watches"], bundle["labels"],
+            scores = backtest_historical_lead_time(bundle["frames"], bundle.get("watches"), bundle["labels"],
                                                   key_secret=token_bytes(32))
         else:
             scores = evaluate_historical_replay(bundle)

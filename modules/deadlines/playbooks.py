@@ -1147,6 +1147,8 @@ def backtest_historical_lead_time(frames, watches, labels, *, key_secret: bytes)
 
     The host must verify opaque snapshot and label references against the
     respective archives and confirm consent for retention and replay.
+    Supply the archived watch list in each frame and pass watches=None if
+    consent changed. A shared watch list is for a stable scope across frames.
     """
     if not isinstance(frames, list) or not 2 <= len(frames) <= 500:
         raise ValueError("Historical lead time needs at least two recorded snapshots.")
@@ -1154,6 +1156,10 @@ def backtest_historical_lead_time(frames, watches, labels, *, key_secret: bytes)
     for frame in frames:
         if not isinstance(frame, dict):
             raise ValueError("Invalid historical capture.")
+        if watches is None and not isinstance(frame.get("watches"), list):
+            raise ValueError("Historical lead time requires archived consent for each capture.")
+        if watches is not None and "watches" in frame:
+            raise ValueError("Historical lead time cannot mix shared and per-capture consent.")
         now = _parse_instant(frame.get("now"))
         snapshot = frame.get("snapshot")
         if not _valid_operational_snapshot(snapshot, now):
@@ -1187,13 +1193,14 @@ def backtest_historical_lead_time(frames, watches, labels, *, key_secret: bytes)
 
 
 def _score_lead_time(frames, watches, labels, *, key_secret, origin):
-    watches = tuple(watches)
+    shared_watches = tuple(watches) if watches is not None else None
     detected = {}
     with closing(sqlite3.connect(":memory:")) as connection:
         _initialize_deadlines(connection)
         for frame in sorted(frames, key=lambda item: _parse_instant(item["now"])):
             snapshot, now = frame["snapshot"], frame["now"]
-            for item in _overnight(connection, snapshot, watches, now, key_secret)["changes"]:
+            frame_watches = frame["watches"] if shared_watches is None else shared_watches
+            for item in _overnight(connection, snapshot, frame_watches, now, key_secret)["changes"]:
                 deadline = item.get("deadline")
                 if deadline is None or deadline["playbook_id"] != NEVER_DEFAULT:
                     continue

@@ -559,6 +559,40 @@ class OperationalOathCollectionTests(unittest.TestCase):
             playbooks.backtest_historical_lead_time(frames, [self.watch], [{**label, "label_ref": None}],
                                                   key_secret=self.runner_secret)
 
+    def test_historical_lead_time_uses_consent_archived_at_each_capture(self):
+        first, later = "2027-01-01T12:00:00Z", "2027-01-03T12:00:00Z"
+        withdrawn = {**self.watch, "active": False, "withdrawn_at": "2027-01-02T12:00:00Z"}
+        other_watch = {**self.watch, "owner": "other-owner"}
+        later_row = {**self.row, "ticket_number": "000000042B"}
+        frames = [
+            {"now": first, "snapshot_ref": "test-capture-first", "snapshot": self.collect(first, self.row),
+             "watches": [self.watch]},
+            {"now": later, "snapshot_ref": "test-capture-later",
+             "snapshot": self.collect(later, later_row, watches=[withdrawn, other_watch]),
+             "watches": [withdrawn, other_watch]},
+        ]
+        labels = [{"user_id": self.watch["owner"], "ticket_number": collect_oath.operational_ticket_alias(
+                   row["ticket_number"], key_secret=self.secret), "hearing_on": "2027-01-09",
+                   "label_ref": f"test-label-{index}", "labelled_at": later}
+                  for index, row in enumerate((self.row, later_row))]
+
+        report = playbooks.backtest_historical_lead_time(frames, None, labels, key_secret=self.runner_secret)
+
+        self.assertEqual((report["labelled"], report["detected"], report["median_lead_days"]), (2, 1, 8))
+        bundle = self.database.with_name("synthetic-history.json")
+        bundle.write_text(json.dumps({"origin": "official_history", "dataset_id": "jz4z-kudi",
+                                      "frames": frames, "labels": labels}), encoding="utf-8")
+        cli = Path(__file__).with_name("replay.py")
+        output = subprocess.run([sys.executable, str(cli), "--lead-time", str(bundle)],
+                                capture_output=True, check=True, text=True, timeout=10)
+        self.assertEqual(json.loads(output.stdout), report)
+        self.assertFalse(self.database.exists())
+        with self.assertRaisesRegex(ValueError, "shared and per-capture consent"):
+            playbooks.backtest_historical_lead_time(frames, [self.watch], labels, key_secret=self.runner_secret)
+        del frames[1]["watches"]
+        with self.assertRaisesRegex(ValueError, "consent for each capture"):
+            playbooks.backtest_historical_lead_time(frames, None, labels, key_secret=self.runner_secret)
+
     def test_case_collision_is_rejected_before_protection_hides_it(self):
         with self.assertRaisesRegex(ValueError, "normalization collision"):
             self.collect("2027-01-01T12:00:00Z", self.row,
@@ -614,7 +648,7 @@ class OperationalOathCollectionTests(unittest.TestCase):
         self.database = Path(directory) / "deadlines.sqlite3"
         self.enterContext(patch.dict(os.environ, {"NYC_DEADLINES_DB": str(self.database)}))
 
-    def collect(self, now, *rows):
+    def collect(self, now, *rows, watches=None):
         at = datetime.fromisoformat(now)
         metadata = {"rowsUpdatedAt": int(at.timestamp())}
 
@@ -630,7 +664,9 @@ class OperationalOathCollectionTests(unittest.TestCase):
             offset = int(params["$offset"][0])
             return list(rows[offset:offset + int(params["$limit"][0])])
 
-        return collect_oath.collect_operational([self.watch], key_secret=self.secret, fetch=fetch, clock=lambda: at)
+        if watches is None:
+            watches = [self.watch]
+        return collect_oath.collect_operational(watches, key_secret=self.secret, fetch=fetch, clock=lambda: at)
 
     def test_ambiguous_empty_lot_is_not_attested_complete(self):
         snapshot = self.collect("2027-01-01T12:00:00Z")
