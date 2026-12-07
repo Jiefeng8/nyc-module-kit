@@ -70,6 +70,15 @@ class SandboxAdapterTests(unittest.TestCase):
             adapter._configured_factory(allow_internet_access=False, network=network)
         create.assert_called_once_with(allow_internet_access=False, network=network)
 
+    def test_explicit_version_tag_selects_the_reviewed_role_template(self):
+        tagged = adapter.E2BDeadlines(eval_template="nyc-eval:deadlines-v1", pdf_template="nyc-pdf:deadlines-v1",
+                                      create=self.create, log=self.log)
+        tagged.verify_fixture("sample_verified_1")
+        self.assertEqual(self.create.call_args.kwargs["template"], "nyc-eval:deadlines-v1")
+        for malformed in ("nyc-eval:", "nyc-eval:version:other", "https://example.invalid/nyc-eval", "nyc-eval:bad\ntag"):
+            with self.subTest(template=malformed), self.assertRaises(adapter.SandboxError):
+                adapter.E2BDeadlines(eval_template=malformed, pdf_template="pdf-pinned")
+
     def test_protected_check_projects_data_and_preserves_lot_mismatch(self):
         alias = "a" * 64
         report = {"report_id": "real-host-reference", "subject_key": {"type": "bbl", "value": "3012340001"},

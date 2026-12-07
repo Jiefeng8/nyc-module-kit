@@ -25,6 +25,7 @@ WORKSPACE = "/tmp/deadlines-job"
 WORKER_FILES = ("sandbox_worker.py", "pdf_render.py", "replay.py", "verify_summons.py")
 WORKER_COMMAND = "python3 -E -B sandbox_worker.py >/dev/null 2>&1"
 SAFE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+TEMPLATE_REFERENCE = re.compile(r"[A-Za-z0-9_-]{1,128}(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,63})?")
 
 
 class SandboxError(RuntimeError):
@@ -52,8 +53,9 @@ class E2BDeadlines:
     """Run deterministic work. The authenticated host retains all write authority."""
 
     def __init__(self, *, eval_template, pdf_template, create=_configured_factory, log=_log_lifecycle):
-        if not all(isinstance(value, str) and SAFE_ID.fullmatch(value) for value in (eval_template, pdf_template)):
-            raise SandboxError("Configure the reviewed E2B template IDs on the host.")
+        if not all(isinstance(value, str) and TEMPLATE_REFERENCE.fullmatch(value)
+                   for value in (eval_template, pdf_template)):
+            raise SandboxError("Configure the reviewed E2B template IDs or versioned names on the host.")
         self.eval_template = eval_template
         self.pdf_template = pdf_template
         self.create = create
