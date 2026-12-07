@@ -461,8 +461,13 @@ class OathCollectionTests(unittest.TestCase):
         self.assertFalse(set(snapshot["oath_rows"][0]) & set(collect_oath.LOCATION_FIELDS))
         with TemporaryDirectory() as directory:
             path = Path(directory) / "public.json"
+            self.assertEqual(collect_oath.read_last_public_snapshot(path)["status"], "missing")
             collect_oath._write_fixture(path, snapshot)
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), snapshot)
+            inspection_time = (datetime.fromisoformat(snapshot["fetched_at"]) + timedelta(days=3)).isoformat()
+            cached = collect_oath.read_last_public_snapshot(path, now=inspection_time)
+            self.assertEqual(cached, {"status": "stale", "snapshot": snapshot})
+            self.assertEqual(collect_oath.read_last_public_snapshot(path, now="2024-12-01T00:00:00Z")["status"], "invalid")
             raw_row = {**snapshot["oath_rows"][0], "ticket_number": "0000000000"}
             with self.assertRaisesRegex(ValueError, "public replay"):
                 collect_oath._write_fixture(path, {**snapshot, "oath_rows": [raw_row]})
@@ -473,6 +478,8 @@ class OathCollectionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "public replay"):
                     collect_oath._write_fixture(path, invalid)
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), snapshot)
+            path.write_text('{"token": "fake-private-value"}', encoding="utf-8")
+            self.assertEqual(collect_oath.read_last_public_snapshot(path), {"status": "invalid", "snapshot": None})
 
     def test_duplicate_conflict_and_invalid_rows(self):
         row = {"ticket_number": "0000000001", "hearing_date": "2027-01-19"}
