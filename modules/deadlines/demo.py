@@ -1,7 +1,7 @@
 """Serve the local Deadlines demo with only Python's standard library."""
 
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -38,9 +38,17 @@ class Demo:
         self.hearing = None
         self.actions = {}
 
-    def submit(self, day):
+    def submit(self, day, scenario="recorded"):
         report = {**self.report, "claim": {**self.report["claim"], "hearing_date": day}}
-        self.verification = service.verify_summons(report, self.fixture)
+        inputs = dict(self.fixture)
+        if scenario == "missing":
+            # Deliberately use an empty saved selection for the same claim.
+            inputs["oath_rows"] = []
+        elif scenario == "stale":
+            inputs["now"] = (datetime.fromisoformat(inputs["now"]) + timedelta(days=3)).isoformat()
+        elif scenario != "recorded":
+            raise ValueError("Unknown replay scenario.")
+        self.verification = service.verify_summons(report, inputs)
         if self.verification["result"] == "verified":
             self.hearing = playbooks.hearing_plan(day, today=datetime.fromisoformat(self.fixture["now"]).date())
             self.hearing["summons_masked"] = cards_render.mask_summons_number(report["claim"]["summons_number"])
@@ -83,7 +91,10 @@ class Demo:
         day = escape(self.report["claim"]["hearing_date"])
         parts = ['<h1>Deadlines &amp; Licences</h1><p>Synthetic replay · local calendar and PDF</p>',
                  '<h2>Summons report</h2>', self.form("submit", "Submit synthetic report", (
-                     f'<label>Claimed hearing date <input name="day" type="date" value="{day}" required></label>'))]
+                     f'<label>Claimed hearing date <input name="day" type="date" value="{day}" required></label>'
+                     '<label>Replay evidence <select name="scenario"><option value="recorded">Recorded fixture</option>'
+                     '<option value="missing">No matching row</option><option value="stale">Stale fixture</option>'
+                     '</select></label>'))]
         if self.verification:
             parts += [f'<h2>Verification · {escape(self.verification["result"])}</h2>',
                       f'<p>{escape(self.verification["explanation"])}</p>']
@@ -91,9 +102,16 @@ class Demo:
                 parts.append(f'<p>Fixture citation: {escape(source["name"])} · {escape(source["row_ref"])} · '
                              f'{escape(source["as_of"])}. <a href="{SOURCE_URL}">NYC Open Data reference</a></p>')
         if self.hearing:
-            parts.append(card_content(cards_render.render_hearing_html(
+            hearing_card = card_content(cards_render.render_hearing_html(
                 [self.hearing], replayed=True, as_of=self.fixture["as_of"],
-                now=datetime.fromisoformat(self.fixture["now"]))))
+                now=datetime.fromisoformat(self.fixture["now"])))
+            # Keep the simulation aligned with the reviewed rule while Track A
+            # coordinates the wording in the shared hearing card.
+            parts.append(hearing_card.replace(
+                escape(cards_render.MISSED_HEARING_NOTICE),
+                'A first request uses the mailing or hand-delivery date of the default decision. '
+                f'<a href="{playbooks.FIRST_REQUEST_CITE["url"]}">OATH rules for reopening a hearing</a>.',
+            ))
             for kind, label in (("reminder", "hearing reminder"), ("checklist", "checklist PDF")):
                 action = self.action(kind)
                 if action is None:
@@ -106,8 +124,11 @@ class Demo:
                 else:
                     parts.append(f'<p>{label.capitalize()}: {escape(action["status"])}.</p>')
                     receipt = action["receipt"] or {}
-                    if kind == "reminder" and receipt.get("ok") and receipt.get("executor") == "local_calendar":
+                    if (kind == "reminder" and action["status"] == "executed"
+                        and receipt.get("ok") and receipt.get("executor") == "local_calendar"):
                         parts.append('<p>Reminder created in the local app calendar.</p>')
+                        parts.append(self.form("undo-reminder", "Undo reminder",
+                                               f'<input type="hidden" name="action" value="{escape(action["action_id"])}">'))
                     if kind == "checklist" and action["status"] == "executed":
                         parts.append('<p><a href="/checklist.pdf">Open approved checklist PDF</a></p>')
         return ('<!doctype html><html lang="en"><meta charset="utf-8">'
@@ -156,7 +177,7 @@ def handler_for(demo):
                     return self.reply(403, b"Invalid demo form token.")
                 command = fields.get("command", [""])[0]
                 if command == "submit":
-                    demo.submit(fields.get("day", [""])[0])
+                    demo.submit(fields.get("day", [""])[0], fields.get("scenario", ["recorded"])[0])
                 elif command in ("reminder", "checklist"):
                     demo.propose(command)
                 elif command in ("approve-reminder", "approve-checklist"):
@@ -164,6 +185,10 @@ def handler_for(demo):
                     if fields["action"][0] != action_id:
                         return self.reply(409, b"The preview changed. Return to the demo and review the new action.")
                     demo.ledger.decide(action_id, "approve", plan_hash=fields["hash"][0], user_id=DEMO_USER)
+                elif command == "undo-reminder":
+                    if fields["action"][0] != demo.actions["reminder"]:
+                        return self.reply(409, b"The reminder changed. Return to the demo and review it.")
+                    demo.ledger.undo(demo.actions["reminder"], user_id=DEMO_USER)
                 else:
                     return self.reply(400, b"Unknown demo action.")
             except (KeyError, PermissionError, ValueError):
