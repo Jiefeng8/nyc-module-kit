@@ -40,6 +40,7 @@ class Demo:
         self.token = secrets.token_urlsafe(32)
         self.verification = None
         self.hearing = None
+        self.missed = None
         self.actions = {}
 
     def submit(self, day, scenario="recorded"):
@@ -58,22 +59,31 @@ class Demo:
             # Advance the simulated publication and clock, not the real one.
             inputs["as_of"] = "2027-01-17T11:00:00Z"
             inputs["now"] = "2027-01-17T12:00:00Z"
+        elif scenario == "missed":
+            inputs["as_of"] = "2027-01-20T11:00:00Z"
+            inputs["now"] = "2027-01-20T12:00:00Z"
+            inputs["oath_rows"] = [{**row, "hearing_status": "DEFAULTED", "hearing_result": "DEFAULTED"}
+                                  for row in inputs["oath_rows"]]
         elif scenario not in ("recorded", "rescheduled"):
             raise ValueError("Unknown replay scenario.")
         self.report, self.inputs, self.scenario = report, inputs, scenario
         self.verification = service.verify_summons(report, inputs)
-        if self.verification["result"] == "verified":
+        self.hearing, self.missed = None, None
+        if self.verification["result"] == "verified" and scenario == "missed":
+            self.missed = playbooks.run_playbook(playbooks.MISSED_HEARING, {
+                "source": playbooks.DATASET, "as_of": inputs["as_of"], "key_hash": "0" * 64,
+                "hearing_date": day, "hearing_status": "DEFAULTED", "hearing_result": "DEFAULTED",
+            }, user_id=DEMO_USER, now=inputs["now"])
+        elif self.verification["result"] == "verified":
             self.hearing = playbooks.hearing_plan(day, today=datetime.fromisoformat(inputs["now"]).date())
             subject = report["subject_key"]
             ticket = claim.get("summons_number")
             if ticket is None and subject["type"] == "summons_number":
                 ticket = subject["value"]
             self.hearing["summons_masked"] = cards_render.mask_summons_number(ticket)
-        else:
-            self.hearing = None
         self.actions.clear()
 
-    def propose(self, kind):
+    def propose(self, kind, *, lang="en"):
         if not self.hearing or kind in self.actions:
             raise ValueError("Submit a verified report before proposing an action.")
         if kind == "reminder":
@@ -83,7 +93,7 @@ class Demo:
             }, ledger_instance=self.ledger)
         else:
             evidence, _ = self.resolve_hearing_evidence(DEMO_USER, [])
-            action = packets.render_packet("hearing_checklist", evidence, user_id=DEMO_USER, ledger=self.ledger,
+            action = packets.render_packet("hearing_checklist", evidence, user_id=DEMO_USER, ledger=self.ledger, lang=lang,
                                            resolve_hearing_evidence=self.resolve_hearing_evidence)
         if not action:
             raise ValueError("The module could not propose that action.")
@@ -112,6 +122,7 @@ class Demo:
                      '<option value="missing">No matching row</option><option value="stale">Stale fixture</option>'
                      '<option value="urgent">Urgent hearing simulation</option>'
                      '<option value="rescheduled">Recorded reschedule</option>'
+                     '<option value="missed">Missed hearing simulation</option>'
                      '</select></label>'))]
         if self.verification:
             parts += [f'<h2>Verification · {escape(self.verification["result"])}</h2>',
@@ -119,6 +130,9 @@ class Demo:
             for source in self.verification["sources"]:
                 parts.append(f'<p>Fixture citation: {escape(source["name"])} · {escape(source["row_ref"])} · '
                              f'{escape(source["as_of"])}. <a href="{SOURCE_URL}">NYC Open Data reference</a></p>')
+        if self.missed:
+            parts.append(f'<h2>Missed hearing simulation</h2><p>{escape(self.missed["reason"])}</p>'
+                         f'<p><a href="{playbooks.OATH_REOPEN}">Official OATH reopening guidance</a></p>')
         if self.hearing:
             if self.scenario == "urgent":
                 parts.append("<p>Simulated clock: the preparation target has passed and the hearing is still ahead.</p>")
@@ -135,7 +149,10 @@ class Demo:
             for kind, label in (("reminder", "hearing reminder"), ("checklist", "checklist PDF")):
                 action = self.action(kind)
                 if action is None:
-                    parts.append(self.form(kind, f"Propose {label}"))
+                    languages = ('<label>PDF language <select name="lang"><option value="en">English</option>'
+                                 '<option value="es">Español</option><option value="zh">简体中文</option></select></label>'
+                                 if kind == "checklist" else "")
+                    parts.append(self.form(kind, f"Propose {label}", languages))
                 elif action["status"] == "proposed":
                     parts.append(card_content(cards_render.render_approval_html([action])))
                     parts.append(self.form(f"approve-{kind}", f"Approve {label}",
@@ -203,7 +220,7 @@ def handler_for(demo):
                 if command == "submit":
                     demo.submit(fields.get("day", [""])[0], fields.get("scenario", ["recorded"])[0])
                 elif command in ("reminder", "checklist"):
-                    demo.propose(command)
+                    demo.propose(command, lang=fields.get("lang", ["en"])[0])
                 elif command in ("approve-reminder", "approve-checklist", "reject-reminder"):
                     choice, kind = command.split("-", 1)
                     action_id = demo.actions[kind]

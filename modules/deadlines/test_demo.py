@@ -8,6 +8,16 @@ from ledger import SQLiteLedger
 
 
 class DemoTests(unittest.TestCase):
+    def test_missed_hearing_demo_keeps_unknown_default_notice_date(self):
+        with closing(SQLiteLedger()) as ledger:
+            demo = Demo(ledger)
+            demo.submit("", "missed")
+            self.assertEqual(demo.verification["result"], "verified")
+            self.assertEqual(demo.missed["answer"], "UNKNOWN")
+            self.assertIn("Official OATH reopening guidance", demo.page())
+            with self.assertRaises(ValueError):
+                demo.propose("reminder")
+
     def test_urgent_and_rescheduled_scenarios_use_their_replay_clocks(self):
         with closing(SQLiteLedger()) as ledger:
             demo = Demo(ledger)
