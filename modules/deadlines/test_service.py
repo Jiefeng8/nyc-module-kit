@@ -82,48 +82,35 @@ class GoalMatchAndVerifiedHandlerTests(unittest.TestCase):
     def test_on_goal_match_ignores_non_oath_and_missing_or_expired_consent(self):
         local_ledger = ledger.InMemoryLedger()
         now = "2026-12-10T15:00:00Z"
-
-        # Non-OATH dataset ignored
-        self.assertIsNone(
-            service.on_goal_match(
-                {
-                    "change": {"dataset_id": "erm2-nwe9", "change": "new", "fields": {"hearing_date": "2027-01-19"}},
-                    "subscription": {"owner": "u1", "key_type": "bbl", "consent_at": "2026-12-01T00:00:00Z"},
-                },
-                ledger_instance=local_ledger,
-                now=now,
-            )
-        )
-
-        # Missing consent_at on sensitive key fails closed
-        self.assertIsNone(
-            service.on_goal_match(
-                {
-                    "change": {"dataset_id": "jz4z-kudi", "change": "new", "fields": {"hearing_date": "2027-01-19"}},
-                    "subscription": {"owner": "u1", "key_type": "summons", "sensitive": True},
-                },
-                ledger_instance=local_ledger,
-                now=now,
-            )
-        )
-
-        # Expired consent fails closed
-        self.assertIsNone(
-            service.on_goal_match(
-                {
-                    "change": {"dataset_id": "jz4z-kudi", "change": "new", "fields": {"hearing_date": "2027-01-19"}},
-                    "subscription": {
-                        "owner": "u1",
-                        "key_type": "summons",
-                        "sensitive": True,
-                        "consent_at": "2026-11-01T00:00:00Z",
-                        "expires_at": "2026-12-09T00:00:00Z",
-                    },
-                },
-                ledger_instance=local_ledger,
-                now=now,
-            )
-        )
+        change = {
+            "change_id": "chg_1",
+            "change": "new",
+            "dataset_id": "jz4z-kudi",
+            "source_id": "oath-hearings",
+            "observed_at": "2026-12-10T12:00:00Z",
+            "fields": {"hearing_date": "2027-01-19", "hearing_status": "NEW ISSUANCE"},
+        }
+        subscription = {"owner": "u1", "key_type": "summons", "consent_at": "2026-12-01T00:00:00Z"}
+        for change_override, subscription_override in (
+            ({"dataset_id": "erm2-nwe9"}, {}),
+            ({"observed_at": "2026-12-07T12:00:00Z"}, {}),
+            ({"observed_at": "2026-12-10T16:00:00Z"}, {}),
+            ({}, {"consent_at": None}),
+            ({}, {"consent_at": "2026-12-10T14:00:00Z"}),
+            ({}, {"expires_at": "2026-12-09T00:00:00Z"}),
+            ({}, {"key_type": "boro_block", "expires_at": "2026-12-09T00:00:00Z"}),
+            ({}, {"active": False}),
+            ({}, {"revoked_at": "2026-12-10T14:00:00Z"}),
+            ({"fields": {"hearing_date": "2026-12-09", "hearing_status": "NEW ISSUANCE"}}, {}),
+            ({"fields": {"hearing_date": "2027-01-19", "hearing_status": "HEARING COMPLETED"}}, {}),
+            ({"change": "changed", "changed_fields": ["penalty_imposed"]}, {}),
+        ):
+            with self.subTest(change=change_override, subscription=subscription_override):
+                self.assertIsNone(service.on_goal_match(
+                    {"change": {**change, **change_override}, "subscription": {**subscription, **subscription_override}},
+                    ledger_instance=local_ledger,
+                    now=now,
+                ))
         self.assertEqual(local_ledger.actions, {})
 
     def test_on_goal_match_proposes_and_executes_under_grant_with_redaction(self):
@@ -136,10 +123,11 @@ class GoalMatchAndVerifiedHandlerTests(unittest.TestCase):
                     "change_id": "chg_1",
                     "dataset_id": "jz4z-kudi",
                     "change": "new",
+                    "observed_at": now,
                     "fields": {
                         "ticket_number": "012345678X",
                         "hearing_date": "2027-01-19",
-                        "hearing_status": "SCHEDULED",
+                        "hearing_status": "NEW ISSUANCE",
                         "respondent_last_name": "PRIVATE_PERSON",
                     },
                 },
@@ -172,29 +160,35 @@ class GoalMatchAndVerifiedHandlerTests(unittest.TestCase):
             "calendar.create_event",
             {"kind": "calendar", "id": "hearings"},
             tier="A",
+            now=datetime.fromisoformat(now),
         )
-        executed = service.on_goal_match(
-            {
-                "change": {
-                    "change_id": "chg_2",
-                    "source_id": "oath-hearings",
-                    "change": "changed",
-                    "fields": {"ticket_number": "9988776655", "hearing_date": "2027-02-10"},
-                },
-                "subscription": {
-                    "sub_id": "sub_2",
-                    "owner": "u2",
-                    "key_type": "bbl",
-                    "key_value": "1000010001",
-                    "sensitive": True,
-                    "consent_at": "2026-12-01T00:00:00Z",
+        match = {
+            "change": {
+                "change_id": "chg_2",
+                "source_id": "oath-hearings",
+                "change": "changed",
+                "observed_at": now,
+                "fields": {
+                    "ticket_number": "9988776655", "hearing_date": "2027-02-10",
+                    "hearing_status": "RESCHEDULED", "hearing_result": "DEFAULTED",
                 },
             },
-            ledger_instance=local_ledger,
-            now=now,
-        )
+            "subscription": {
+                "sub_id": "sub_2",
+                "owner": "u2",
+                "key_type": "bbl",
+                "key_value": "1000010001",
+                "sensitive": True,
+                "consent_at": "2026-12-01T00:00:00Z",
+            },
+        }
+        executed = service.on_goal_match(match, ledger_instance=local_ledger, now=now)
         self.assertEqual(executed["status"], "executed")
         self.assertEqual(executed["decided_by"], f"grant:{grant['grant_id']}")
+        self.assertNotIn("event_start", executed["payload"])
+        self.assertEqual(service.on_goal_match(match, ledger_instance=local_ledger, now=now), executed)
+        self.assertEqual(len(local_ledger.actions), 2)
+        self.assertEqual(local_ledger.get_grant(grant["grant_id"])["uses"], 1)
 
     def test_on_goal_match_removed_or_defaulted_emits_alert_card_without_invented_deadline(self):
         local_ledger = ledger.InMemoryLedger()
@@ -237,22 +231,23 @@ class GoalMatchAndVerifiedHandlerTests(unittest.TestCase):
 
     def test_on_report_verified_uses_ny_timezone_and_hearing_plan(self):
         local_ledger = ledger.InMemoryLedger()
-        # 2027-01-20T02:00:00Z is still 2027-01-19 in America/New_York (same day as hearing)
-        act = service.on_report_verified(
-            {
-                "kind": "summons",
-                "user_id": "u_ny",
-                "report_id": "rep_ny",
-                "summons_number": "012345678X",
-                "hearing_date": "2027-01-19",
-            },
-            ledger_instance=local_ledger,
-            now="2027-01-20T02:00:00Z",
-        )
+        # At 04:30 UTC in summer, NYC is already on July 20 even without tzdata.
+        with patch.object(playbooks, "NEW_YORK", None):
+            act = service.on_report_verified(
+                {
+                    "kind": "summons",
+                    "user_id": "u_ny",
+                    "report_id": "rep_ny",
+                    "summons_number": "012345678X",
+                    "hearing_date": "2027-07-19",
+                },
+                ledger_instance=local_ledger,
+                now="2027-07-20T04:30:00Z",
+            )
         self.assertIsNotNone(act)
-        self.assertEqual(act["payload"]["hearing_on"], "2027-01-19")
-        self.assertEqual(act["payload"]["prep_by"], "2027-01-12")
-        self.assertEqual(act["payload"]["event_start"], "2027-01-19T09:00:00Z")
+        self.assertEqual(act["payload"]["hearing_on"], "2027-07-19")
+        self.assertEqual(act["payload"]["prep_by"], "2027-07-12")
+        self.assertNotIn("event_start", act["payload"])
 
 
 class ScheduledDispatchAndRouterTests(unittest.TestCase):
@@ -299,27 +294,85 @@ class ScheduledDispatchAndRouterTests(unittest.TestCase):
                         }
                     ],
                 }
+                unconfirmed_default = {
+                    **snapshot["oath_rows"][0],
+                    "ticket_number": collect_oath.operational_ticket_alias("000000042B", key_secret=collector_secret),
+                    "hearing_date": "2026-12-09T00:00:00.000",
+                    "hearing_status": "DEFAULTED",
+                    "hearing_result": "DEFAULTED",
+                }
+                confirmed_default = {
+                    **unconfirmed_default,
+                    "ticket_number": collect_oath.operational_ticket_alias("000000043B", key_secret=collector_secret),
+                }
+                snapshot["oath_rows"].extend([unconfirmed_default, confirmed_default])
+                confirmed_key = playbooks._summons_hash(runner_secret, confirmed_default["ticket_number"])
                 playbooks.run_overnight_checks(
                     snapshot,
                     watches,
                     now="2026-12-10T12:10:00Z",
                     key_secret=runner_secret,
+                    default_notices={
+                        ("u_disp", confirmed_key): {
+                            "source": "user:u_disp",
+                            "missed_hearing_on": "2026-12-09",
+                            "default_notice_delivered_on": "2026-12-10",
+                            "recorded_at": "2026-12-10T12:00:00Z",
+                            "reopening_history": "first_request_confirmed",
+                        },
+                    },
+                    holiday_calendar={"valid_from": "2026-01-01", "valid_through": "2027-12-31", "holidays": []},
                 )
 
-                local_ledger = ledger.InMemoryLedger()
-                summary = service.dispatch_due_deadline_events(
-                    watches=watches,
-                    now="2026-12-11T12:00:00Z",
-                    ledger_instance=local_ledger,
-                    horizon_days=1,
-                )
-                self.assertFalse(summary["skipped"])
-                self.assertEqual(summary["failed"], 0)
-                self.assertGreaterEqual(summary["dispatched"], 1)
+                event_db = Path(tmpdir) / "events.sqlite3"
+                listener_deadlines = []
+                dispatch_job = next(job["run"] for job in service.jobs if job["name"] == "deadlines.dispatch_due_events")
+                finish = playbooks._finish_deadline_event
+                failed_once = False
 
-                due_events = local_ledger.list_events("deadline.due")
-                self.assertEqual(len(due_events), summary["dispatched"])
+                def fail_first_ack(connection, event_id, token, *, delivered, clock):
+                    nonlocal failed_once
+                    if delivered and not failed_once:
+                        failed_once = True
+                        raise OSError("Simulated failure after outbox commit")
+                    return finish(connection, event_id, token, delivered=delivered, clock=clock)
+
+                local_ledger = ledger.SQLiteLedger(event_db)
+                try:
+                    service.configure_watch_provider(lambda: iter(watches), event_ledger=local_ledger)
+                    with patch.object(playbooks, "_finish_deadline_event", fail_first_ack), self.assertLogs(service.__name__):
+                        first = dispatch_job(now="2026-12-11T12:00:00Z")
+                    self.assertEqual(first, {"reserved": 3, "dispatched": 2, "failed": 1, "skipped": False})
+                finally:
+                    local_ledger.close()
+
+                reopened = ledger.SQLiteLedger(event_db)
+                try:
+                    def inspect_deadline(payload):
+                        rows = playbooks.deadlines_for(
+                            payload["user_id"], now="2026-12-11T12:01:00Z", watches=watches
+                        )
+                        listener_deadlines.extend(rows["answer"])
+
+                    reopened.subscribe("deadline.due", inspect_deadline)
+                    service.configure_watch_provider(lambda: iter(watches), event_ledger=reopened)
+                    self.assertEqual(dispatch_job(now="2026-12-11T12:01:00Z")["dispatched"], 1)
+                    due, = reopened.list_events("deadline.due")
+                    self.assertEqual(due["payload"]["due_on"], "2026-12-11")
+                    self.assertNotIn("payload", due["payload"])
+                    self.assertEqual(listener_deadlines[0]["deadline_id"], due["payload"]["deadline_id"])
+                    alerts = {event["payload"]["facts"][0]["kind"]: event
+                              for event in reopened.list_events("card.ready")}
+                    self.assertEqual(set(alerts), {"oath_default", "oath_default_notice"})
+                    missing = alerts["oath_default"]
+                    self.assertEqual(missing["payload"]["user_id"], "u_disp")
+                    self.assertNotIn("2027-", json.dumps(missing))
+                    self.assertEqual(missing["payload"]["dedupe_key"], missing["event_id"])
+                    self.assertIn("2027-02-23", alerts["oath_default_notice"]["payload"]["why_mine"])
+                finally:
+                    reopened.close()
             finally:
+                service.configure_watch_provider(None)
                 if old_env is None:
                     os.environ.pop("NYC_DEADLINES_DB", None)
                 else:
@@ -364,10 +417,13 @@ class ScheduledDispatchAndRouterTests(unittest.TestCase):
         with patch.dict(sys.modules, {"fastapi": fake_fastapi}):
             service.build_router(ledger_instance=local_ledger)
 
-        # GET /deadlines returns Reply shape
-        reply = routes[("GET", "/deadlines")](horizon_days=90, session_user_id="u_r")
-        self.assertIn("answer", reply)
-        self.assertIsInstance(reply["answer"], list)
+        watches = [{"owner": "u_r", "key_type": "bbl", "key_value": "3012340001"}]
+        with patch.object(service, "_WATCH_PROVIDER", lambda: iter(watches)), patch.object(
+            service, "deadlines_for", return_value={"answer": []},
+        ) as list_deadlines:
+            reply = routes[("GET", "/deadlines")](horizon_days=90, session_user_id="u_r")
+            list_deadlines.assert_called_once_with("u_r", horizon_days=90, watches=tuple(watches))
+            self.assertEqual(reply["answer"], [])
 
         # POST /playbooks/{playbook_id}/run rejects spoofed user_id and previews cleanly
         with self.assertRaises(FakeHTTPException) as spoof_pb:
@@ -423,6 +479,43 @@ class ScheduledDispatchAndRouterTests(unittest.TestCase):
         self.assertEqual(pkt_action["status"], "proposed")
         self.assertEqual(pkt_action["user_id"], "u_r")
         self.assertIn(pkt_action["action_id"], local_ledger.actions)
+
+    def test_real_fastapi_binds_the_session_and_forwards_host_packet_resolver(self):
+        try:
+            from fastapi import FastAPI
+            from fastapi.testclient import TestClient
+        except ImportError:
+            self.skipTest("FastAPI test client is optional")
+
+        def resolve_heat(user_id, facts):
+            self.assertEqual(user_id, "u_router")
+            self.assertEqual(facts, [{"fact_id": "heat-1"}])
+            return [{
+                "source": f"user:{user_id}",
+                "fetched_at": "2026-12-10T12:00:00Z",
+                "value": {"indoor_f": 56},
+            }]
+
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def bind_test_session(request, call_next):
+            if request.headers.get("x-test-session") == "present":
+                request.state.user_id = "u_router"
+            return await call_next(request)
+
+        local_ledger = ledger.InMemoryLedger()
+        self.addCleanup(local_ledger.close)
+        app.include_router(service.build_router(local_ledger, resolve_heat_evidence=resolve_heat))
+        with TestClient(app) as client:
+            self.assertEqual(client.get("/deadlines").status_code, 401)
+            headers = {"x-test-session": "present"}
+            self.assertEqual(client.get("/deadlines?user_id=other", headers=headers).status_code, 403)
+            response = client.post(
+                "/packets/render", json={"kind": "heat_log", "facts": [{"fact_id": "heat-1"}]}, headers=headers,
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["payload"]["facts"][0]["value"]["indoor_f"], 56)
 
 
 if __name__ == "__main__":

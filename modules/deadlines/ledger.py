@@ -545,32 +545,48 @@ class SQLiteLedger:
                 for r in rows
             ]
 
-    def emit_event(self, topic: str, payload: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
-        """Persist an event to the SQLite outbox and notify registered listeners."""
-        return self._emit(topic, payload, ts=_utc_now(now))
-
-    def _emit(self, topic: str, payload: dict[str, Any], *, ts: datetime) -> dict[str, Any]:
-        """Write an event to the SQLite outbox first, then notify registered listeners."""
-        event_id = f"evt_{uuid.uuid4().hex[:12]}"
+    def emit_event(
+        self,
+        topic: str,
+        payload: dict[str, Any],
+        *,
+        now: datetime | None = None,
+        event_id: str | None = None,
+        notify: bool = True,
+    ) -> dict[str, Any]:
+        """Persist an event once. Transactional callers can notify after acknowledging it."""
+        event_id = event_id or f"evt_{uuid.uuid4().hex[:12]}"
         payload_json = json.dumps(payload, sort_keys=True)
-        created_at = _iso(ts)
-        with self._lock:
-            with self._conn:
-                self._conn.execute(
-                    "INSERT INTO events (event_id, topic, payload_json, created_at) VALUES (?, ?, ?, ?)",
-                    (event_id, topic, payload_json, created_at),
-                )
-            callbacks = list(self._listeners.get(topic, ())) + list(self._listeners.get("*", ()))
-
-        for cb in callbacks:
-            cb(json.loads(payload_json))
-
-        return {
+        created_at = _iso(_utc_now(now))
+        with self._lock, self._conn:
+            inserted = self._conn.execute(
+                """INSERT INTO events (event_id, topic, payload_json, created_at) VALUES (?, ?, ?, ?)
+                   ON CONFLICT(event_id) DO NOTHING""",
+                (event_id, topic, payload_json, created_at),
+            ).rowcount
+            if not inserted:
+                row = self._conn.execute("SELECT * FROM events WHERE event_id = ?", (event_id,)).fetchone()
+                topic, payload_json, created_at = row["topic"], row["payload_json"], row["created_at"]
+        event = {
             "event_id": event_id,
             "topic": topic,
             "payload": json.loads(payload_json),
             "created_at": created_at,
         }
+        if inserted and notify:
+            self.notify_event(event)
+        return event
+
+    def notify_event(self, event: dict[str, Any]) -> None:
+        """Deliver an already persisted event to the current in-process listeners."""
+        with self._lock:
+            callbacks = list(self._listeners.get(event["topic"], ())) + list(self._listeners.get("*", ()))
+        payload_json = json.dumps(event["payload"])
+        for callback in callbacks:
+            callback(json.loads(payload_json))
+
+    def _emit(self, topic: str, payload: dict[str, Any], *, ts: datetime) -> dict[str, Any]:
+        return self.emit_event(topic, payload, now=ts)
 
     def _emit_card_ready(
         self,
@@ -829,32 +845,42 @@ class SQLiteLedger:
         scope: dict[str, Any] | None = None,
         thread_id: str | None = None,
         now: datetime | None = None,
+        dedupe_key: str | None = None,
     ) -> dict[str, Any]:
         """Record a proposed action; refuse Level-3, auto-execute Level-1 if covered by a live grant."""
         if _is_forbidden_action(type, tier):
             raise PermissionError("We never submit forms or pay anything")
 
         ts = _utc_now(now)
-        action_id = f"act_{uuid.uuid4().hex[:12]}"
+        if dedupe_key is None:
+            action_id = f"act_{uuid.uuid4().hex[:12]}"
+        else:
+            identity = json.dumps([user_id, type, dedupe_key])
+            action_id = f"act_{hashlib.sha256(identity.encode()).hexdigest()}"
         payload_copy = json.loads(json.dumps(payload))
         scope_copy = json.loads(json.dumps(scope)) if scope is not None else None
         effective_preview = _enrich_packet_preview(type, payload_copy, preview)
         plan_hash = compute_plan_hash(user_id, type, tier, payload_copy, effective_preview)
         ttl = _iso(ts + timedelta(seconds=ttl_seconds))
 
-        matching_grant: dict[str, Any] | None = None
-        if proposed_by == "module":
-            matching_grant = self._find_matching_grant(
-                user_id=user_id,
-                action_type=type,
-                tier=tier,
-                payload=payload_copy,
-                scope=scope_copy,
-                ts=ts,
-            )
-
         claimed_auto_lock = False
         with self._lock, self._conn:
+            if dedupe_key is not None:
+                self._conn.execute("BEGIN IMMEDIATE")
+                existing = self._get_action_row(action_id)
+                if existing is not None:
+                    return self._row_to_action(existing)
+
+            matching_grant = None
+            if proposed_by == "module":
+                matching_grant = self._find_matching_grant(
+                    user_id=user_id,
+                    action_type=type,
+                    tier=tier,
+                    payload=payload_copy,
+                    scope=scope_copy,
+                    ts=ts,
+                )
             if matching_grant is not None:
                 try:
                     self._conn.execute(

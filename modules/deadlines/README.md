@@ -81,6 +81,12 @@ watch consent, and evidence from trusted sources before calling them.
 | `withdraw_watch_consent(user_id, bbl, now=...)` | Removes watch-derived deadline and pending alert data for the specified owner and lot. Its timestamp also fences off older consent records. Opaque delivery IDs may remain for deduplication. |
 | `render_packet(...)` and `approved_packet_pdf(...)` | The host supplies authorized evidence resolvers for factual hearing and heat-log data. On download, re-resolve the approved evidence against current consent and authoritative records. Changed evidence or PDF bytes require a new approval. |
 
+Register the host's current watch provider and a separate file-backed outbox
+with `configure_watch_provider(provider, event_ledger=ledger)` before enabling
+the dispatch job. The same provider supplies authorized watches to
+`GET /deadlines`. Pass the host's packet evidence resolvers to `build_router`
+to enable factual hearing checklists and heat logs over HTTP.
+
 Operational pages default to 85 rows and allow an explicit size of 1–200.
 A run is limited to 100 lots, 10,000 rows per lot, 1,000 page requests before
 transport retries, and 50,000 fetched rows. Truncated-by-budget, invalid, and

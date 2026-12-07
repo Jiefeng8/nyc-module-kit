@@ -5,10 +5,11 @@ CI can import this file with no installed packages and no API keys.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Callable
+import logging
+from typing import Any
 import uuid
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
     from .cards_render import (
@@ -17,9 +18,14 @@ try:
         mask_summons_number,
         redact_third_party_names,
     )
-    from .ledger import DEFAULT_LEDGER
+    from .ledger import DEFAULT_LEDGER, SQLiteLedger
     from .packets import approved_packet_pdf, render_packet
     from .playbooks import (
+        MAX_SNAPSHOT_AGE,
+        _confirms_default,
+        _confirms_upcoming,
+        _ny_day,
+        _oath_code,
         deadlines_for,
         dispatch_deadline_event,
         hearing_plan,
@@ -28,7 +34,7 @@ try:
         run_playbook,
         withdraw_watch_consent,
     )
-    from .verify_summons import verify_summons
+    from .verify_summons import MASKABLE_TICKET_PATTERN, _lookup_ticket, _parse_instant, verify_summons
 except ImportError:
     from cards_render import (
         approval_text_fallback,
@@ -36,9 +42,14 @@ except ImportError:
         mask_summons_number,
         redact_third_party_names,
     )
-    from ledger import DEFAULT_LEDGER
+    from ledger import DEFAULT_LEDGER, SQLiteLedger
     from packets import approved_packet_pdf, render_packet
     from playbooks import (
+        MAX_SNAPSHOT_AGE,
+        _confirms_default,
+        _confirms_upcoming,
+        _ny_day,
+        _oath_code,
         deadlines_for,
         dispatch_deadline_event,
         hearing_plan,
@@ -47,13 +58,15 @@ except ImportError:
         run_playbook,
         withdraw_watch_consent,
     )
-    from verify_summons import verify_summons
+    from verify_summons import MASKABLE_TICKET_PATTERN, _lookup_ticket, _parse_instant, verify_summons
 
 
 _OATH_DATASET_ID = "jz4z-kudi"
 _OATH_SOURCE_ID = "oath-hearings"
 _SENSITIVE_SUBSCRIPTION_KEYS = frozenset({"summons", "summons_number", "bbl", "bin"})
-_WATCH_PROVIDER: Callable[[], Any] | None = None
+_WATCH_PROVIDER: Callable[[], Iterable[dict[str, Any]]] | None = None
+_DEADLINE_EVENT_LEDGER: SQLiteLedger | None = None
+_LOG = logging.getLogger(__name__)
 
 
 def _resolve_now_utc(now: str | datetime | date | None = None) -> datetime:
@@ -65,6 +78,8 @@ def _resolve_now_utc(now: str | datetime | date | None = None) -> datetime:
         return datetime(now.year, now.month, now.day, 12, 0, tzinfo=timezone.utc)
     if isinstance(now, str) and now.strip():
         text = now.strip()
+        if len(text) == 10:
+            return _resolve_now_utc(date.fromisoformat(text))
         if text.endswith("Z"):
             text = text[:-1] + "+00:00"
         parsed = datetime.fromisoformat(text)
@@ -72,32 +87,21 @@ def _resolve_now_utc(now: str | datetime | date | None = None) -> datetime:
     raise ValueError("now must be an ISO timestamp, datetime, date, or None")
 
 
-def _ny_date(dt: datetime) -> date:
-    try:
-        return dt.astimezone(ZoneInfo("America/New_York")).date()
-    except ZoneInfoNotFoundError:
-        return dt.astimezone(timezone(timedelta(hours=-5))).date()
-
-
-def _parse_iso_utc(value: Any) -> datetime | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
-
-
-def configure_watch_provider(provider: Callable[[], Any] | None) -> None:
-    """Register an authenticated host watch provider for scheduled due-event dispatch."""
-    global _WATCH_PROVIDER
+def configure_watch_provider(
+    provider: Callable[[], Iterable[dict[str, Any]]] | None,
+    *,
+    event_ledger: SQLiteLedger | None = None,
+) -> None:
+    """Register trusted watches and a file-backed outbox for scheduled delivery."""
+    if event_ledger is not None and event_ledger.db_path in {"", ":memory:"}:
+        raise ValueError("Scheduled deadline delivery requires a file-backed ledger.")
+    global _WATCH_PROVIDER, _DEADLINE_EVENT_LEDGER
     _WATCH_PROVIDER = provider
+    _DEADLINE_EVENT_LEDGER = event_ledger
+
+
+def _current_watches() -> tuple[dict[str, Any], ...]:
+    return tuple(_WATCH_PROVIDER() or ()) if _WATCH_PROVIDER is not None else ()
 
 
 # ---- Exposed tool functions (names fixed in plan/SHARED.md §7) ----
@@ -158,26 +162,18 @@ def undo(action_id: str, *, user_id: str) -> dict[str, Any]:
 
 # ---- Event handlers (topics fixed in plan/SHARED.md §8) ----
 
-def _extract_summons_from_goal_match(
-    change: dict[str, Any],
-    subscription: dict[str, Any],
-) -> str | None:
-    fields = change.get("fields") if isinstance(change.get("fields"), dict) else {}
+def _extract_summons_from_goal_match(change: dict[str, Any], fields: dict[str, Any]) -> str | None:
     for key in ("summons_number", "ticket_number"):
-        val = fields.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
+        ticket = _lookup_ticket(fields.get(key))
+        if MASKABLE_TICKET_PATTERN.fullmatch(ticket):
+            return ticket
     place_keys = change.get("place_keys")
     if isinstance(place_keys, list):
         for item in place_keys:
             if isinstance(item, dict) and item.get("type") in ("summons", "summons_number"):
-                val = item.get("value")
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
-    if subscription.get("key_type") in ("summons", "summons_number"):
-        val = subscription.get("key_value")
-        if isinstance(val, str) and val.strip():
-            return val.strip()
+                ticket = _lookup_ticket(item.get("value"))
+                if MASKABLE_TICKET_PATTERN.fullmatch(ticket):
+                    return ticket
     return None
 
 
@@ -197,7 +193,7 @@ def on_goal_match(
 
     dataset_id = str(change.get("dataset_id") or "").strip().lower()
     source_id = str(change.get("source_id") or "").strip().lower()
-    if dataset_id != _OATH_DATASET_ID and source_id != _OATH_SOURCE_ID:
+    if dataset_id != _OATH_DATASET_ID and (dataset_id or source_id != _OATH_SOURCE_ID):
         return None
 
     owner = subscription.get("owner")
@@ -207,32 +203,44 @@ def on_goal_match(
 
     try:
         now_dt = _resolve_now_utc(now)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
 
+    observed_at = _parse_instant(change.get("observed_at"))
+    change_id = change.get("change_id")
+    if not isinstance(change_id, str) or not change_id or observed_at is None:
+        return None
+    if observed_at > now_dt or now_dt - observed_at > MAX_SNAPSHOT_AGE:
+        return None
+    if subscription.get("active", True) is not True or any(
+        subscription.get(field) is not None for field in ("revoked_at", "withdrawn_at")
+    ):
+        return None
+    raw_expires = subscription.get("expires_at")
+    if raw_expires is not None:
+        expires_dt = _parse_instant(raw_expires)
+        if expires_dt is None or expires_dt <= now_dt:
+            return None
     key_type = str(subscription.get("key_type") or "").strip().lower()
     requires_consent = bool(subscription.get("sensitive")) or key_type in _SENSITIVE_SUBSCRIPTION_KEYS
     if requires_consent:
-        consent_dt = _parse_iso_utc(subscription.get("consent_at"))
-        if consent_dt is None or consent_dt > now_dt:
+        consent_dt = _parse_instant(subscription.get("consent_at"))
+        if consent_dt is None or consent_dt > observed_at:
             return None
-        raw_expires = subscription.get("expires_at")
-        if raw_expires is not None:
-            expires_dt = _parse_iso_utc(raw_expires)
-            if expires_dt is None or expires_dt <= now_dt:
-                return None
 
-    safe_change = redact_third_party_names(change)
-    fields = safe_change.get("fields") if isinstance(safe_change.get("fields"), dict) else {}
-    raw_summons = _extract_summons_from_goal_match(safe_change, subscription)
+    fields = change.get("fields") if isinstance(change.get("fields"), dict) else {}
+    raw_summons = _extract_summons_from_goal_match(change, fields)
     masked_summons = mask_summons_number(raw_summons)
-    change_kind = str(safe_change.get("change") or "").strip().lower()
-    status_upper = str(fields.get("hearing_status") or fields.get("status") or "").strip().upper()
+    change_kind = str(change.get("change") or "").strip().lower()
+    if change_kind not in {"new", "changed", "removed"}:
+        return None
+    status = _oath_code(fields.get("hearing_status") or fields.get("status"))
+    result = _oath_code(fields.get("hearing_result"))
+    match_id = uuid.uuid5(uuid.NAMESPACE_URL, repr((user_id, change_id))).hex
+    dedupe_key = f"goal_match:{match_id}"
     target_ledger = ledger_instance if ledger_instance is not None else DEFAULT_LEDGER
 
-    if change_kind == "removed" or status_upper in {"DEFAULTED", "MISSED"}:
-        card_id = f"crd_{uuid.uuid4().hex[:12]}"
-        change_id = safe_change.get("change_id")
+    if change_kind == "removed" or _confirms_default(status, result):
         if change_kind == "removed":
             title = (
                 f"OATH record removed for summons {masked_summons} (unofficial summary of public records)"
@@ -255,7 +263,7 @@ def on_goal_match(
                 "OATH decides (unofficial summary of public records)."
             )
         card: dict[str, Any] = {
-            "card_id": card_id,
+            "card_id": f"crd_{match_id}",
             "user_id": user_id,
             "kind": "alert",
             "title": title,
@@ -266,46 +274,49 @@ def on_goal_match(
                     "source": _OATH_DATASET_ID,
                     "value": {
                         "change": change_kind,
-                        "status": status_upper or "UNKNOWN",
+                        "status": "DEFAULTED" if change_kind != "removed" else "UNKNOWN",
                         "summons_masked": masked_summons,
                     },
-                    "known_at": safe_change.get("source_updated_at") or safe_change.get("observed_at"),
+                    "known_at": observed_at.isoformat(),
                 }
             ],
             "action_ids": [],
             "priority": 1,
             "created_at": now_dt.isoformat().replace("+00:00", "Z"),
-            "dedupe_key": f"goal_match:{change_id or card_id}",
+            "dedupe_key": dedupe_key,
         }
-        return target_ledger.emit_event("card.ready", card, now=now_dt)
+        return target_ledger.emit_event("card.ready", card, now=now_dt, event_id=dedupe_key)
 
-    if change_kind not in {"new", "changed"}:
+    if not _confirms_upcoming(status, result):
+        return None
+    changed_fields = change.get("changed_fields")
+    if change_kind == "changed" and isinstance(changed_fields, list) and not any(
+        field in changed_fields for field in ("hearing_date", "hearing_status", "hearing_result")
+    ):
         return None
 
-    ny_today = _ny_date(now_dt)
+    ny_today = _ny_day(now_dt)
+    if ny_today is None:
+        return None
     plan = hearing_plan(fields.get("hearing_date"), today=ny_today)
-    if plan["hearing_on"] == "UNKNOWN":
+    if plan["hearing_on"] == "UNKNOWN" or date.fromisoformat(plan["hearing_on"]) < ny_today:
         return None
 
     hearing_iso = plan["hearing_on"]
     prep_by = plan["prep_by"]
-    scope = payload.get("scope") or {"kind": "calendar", "id": "hearings"}
-    action_payload: dict[str, Any] = redact_third_party_names(
-        {
-            "kind": "hearing_reminder",
-            "hearing_on": hearing_iso,
-            "due_on": hearing_iso,
-            "prep_by": prep_by,
-            "summons_masked": masked_summons,
-            "change_id": safe_change.get("change_id"),
-            "sub_id": subscription.get("sub_id"),
-        }
-    )
-    if date.fromisoformat(hearing_iso) >= ny_today:
-        action_payload["event_start"] = f"{hearing_iso}T09:00:00Z"
+    action_payload = {
+        "kind": "hearing_reminder",
+        "hearing_on": hearing_iso,
+        "due_on": hearing_iso,
+        "prep_by": prep_by,
+        "summons_masked": masked_summons,
+        "change_id": change_id,
+        "sub_id": subscription.get("sub_id"),
+    }
 
+    subject = f" for summons {masked_summons}" if raw_summons else ""
     preview = (
-        f"Add OATH hearing reminder for summons {masked_summons} on {hearing_iso} "
+        f"Add OATH hearing reminder{subject} on {hearing_iso} "
         "(unofficial summary of public records)"
     )
     return target_ledger.propose_action(
@@ -316,7 +327,9 @@ def on_goal_match(
         preview=preview,
         goal_id=subscription.get("goal_id"),
         plan_id=subscription.get("plan_id"),
-        scope=scope,
+        scope={"kind": "calendar", "id": "hearings"},
+        now=now_dt,
+        dedupe_key=dedupe_key,
     )
 
 
@@ -335,9 +348,11 @@ def on_report_verified(
 
     try:
         now_dt = _resolve_now_utc(now)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
-    ny_today = _ny_date(now_dt)
+    ny_today = _ny_day(now_dt)
+    if ny_today is None:
+        return None
 
     claim = payload.get("claim") if isinstance(payload.get("claim"), dict) else {}
     raw_hearing_date = payload.get("hearing_date") or claim.get("hearing_date")
@@ -445,11 +460,37 @@ handlers = {
 
 # ---- Scheduled jobs ----
 
-_EVENT_TOPIC_MAP = {
-    "deadline.due": "deadline.due",
-    "missed_hearing_notification": "deadlines.missed_hearing_notification",
-    "default_notice_missing": "deadlines.default_notice_missing",
-}
+def _deadline_delivery(event: dict[str, Any], now: datetime) -> tuple[str, dict[str, Any]]:
+    payload = event["payload"]
+    if event.get("topic") == "deadline.due":
+        return "deadline.due", redact_third_party_names(payload)
+
+    if event.get("kind") == "default_notice_missing":
+        title = "OATH default recorded. Check your official notice."
+        why_mine = payload["message"]
+        fact = {"kind": "oath_default", "source": payload["source"], "value": payload["hearing_on"]}
+    elif event.get("kind") == "missed_hearing_notification":
+        title = "OATH missed-hearing notice"
+        why_mine = (
+            f"If you are the respondent, the calculated first-request date is {payload['due_on']}. "
+            "Check your official default decision and contact OATH about reopening."
+        )
+        fact = {**payload["source_fact"], "place": {}}
+    else:
+        raise ValueError("Unknown deadline event kind.")
+    event_id = event["event_id"]
+    return "card.ready", {
+        "card_id": f"crd_{event_id}",
+        "user_id": payload["user_id"],
+        "kind": "alert",
+        "title": f"{title} (unofficial summary of public records)",
+        "why_mine": why_mine,
+        "facts": [redact_third_party_names(fact)],
+        "action_ids": [],
+        "priority": 1,
+        "created_at": now.isoformat(),
+        "dedupe_key": event_id,
+    }
 
 
 def dispatch_due_deadline_events(
@@ -461,13 +502,15 @@ def dispatch_due_deadline_events(
     limit: int = 100,
 ) -> dict[str, Any]:
     """Reserve and durably dispatch due deadline and missed-hearing events to the ledger bus."""
-    resolved_watches = watches if watches is not None else (_WATCH_PROVIDER() if _WATCH_PROVIDER is not None else None)
+    resolved_watches = tuple(watches) if watches is not None else _current_watches()
     if not resolved_watches:
         return {"reserved": 0, "dispatched": 0, "failed": 0, "skipped": True}
 
     now_dt = _resolve_now_utc(now)
     now_iso = now_dt.isoformat().replace("+00:00", "Z")
-    target_ledger = ledger_instance if ledger_instance is not None else DEFAULT_LEDGER
+    target_ledger = ledger_instance if ledger_instance is not None else _DEADLINE_EVENT_LEDGER
+    if target_ledger is None or target_ledger.db_path in {"", ":memory:"}:
+        raise RuntimeError("Configure a durable event ledger before dispatching deadline events.")
 
     due_events = reserve_deadline_events(resolved_watches, now=now_iso, horizon_days=horizon_days, limit=limit)
     missed_events = reserve_missed_hearing_notifications(resolved_watches, now=now_iso, limit=limit)
@@ -476,21 +519,34 @@ def dispatch_due_deadline_events(
     dispatched = 0
     failed = 0
 
+    queued_event = None
+
     def _accept(event: dict[str, Any]) -> bool:
-        raw_topic = str(event.get("topic") or "deadline.due")
-        topic = _EVENT_TOPIC_MAP.get(raw_topic, f"deadlines.{raw_topic}")
-        safe_event = redact_third_party_names(event)
-        target_ledger.emit_event(topic, safe_event, now=now_dt)
+        nonlocal queued_event
+        topic, payload = _deadline_delivery(event, now_dt)
+        queued_event = target_ledger.emit_event(
+            topic, payload, now=now_dt, event_id=event["event_id"], notify=False
+        )
         return True
 
     for event in all_events:
+        queued_event = None
         try:
-            if dispatch_deadline_event(event, resolved_watches, now=now_iso, accept=_accept):
-                dispatched += 1
-            else:
-                failed += 1
+            current_watches = _current_watches() if watches is None else resolved_watches
+            accepted = dispatch_deadline_event(event, current_watches, now=now_iso, accept=_accept)
         except Exception:
+            _LOG.exception("Failed to dispatch a deadline event")
             failed += 1
+            continue
+        if not accepted:
+            failed += 1
+            continue
+        dispatched += 1
+        if queued_event is not None:
+            try:
+                target_ledger.notify_event(queued_event)
+            except Exception:
+                _LOG.exception("Listener failed for a persisted deadline event")
 
     return {
         "reserved": len(all_events),
@@ -518,6 +574,8 @@ def build_router(
     ledger_instance: Any = None,
     *,
     auth_dependency: Any = None,
+    resolve_hearing_evidence: Callable | None = None,
+    resolve_heat_evidence: Callable | None = None,
 ) -> Any:
     """Build the FastAPI APIRouter lazily using authenticated session identities."""
     try:
@@ -528,7 +586,7 @@ def build_router(
     target_ledger = ledger_instance if ledger_instance is not None else DEFAULT_LEDGER
     api = APIRouter()
 
-    def _default_session_user(request: Request) -> str:
+    def _default_session_user(request) -> str:
         state = getattr(request, "state", None)
         uid = getattr(state, "user_id", None) if state is not None else None
         if not uid and state is not None:
@@ -547,6 +605,8 @@ def build_router(
             raise HTTPException(status_code=401, detail="Authenticated session required")
         return uid.strip()
 
+    # FastAPI must see the Request class even though it is imported lazily.
+    _default_session_user.__annotations__["request"] = Request
     resolved_auth = auth_dependency if auth_dependency is not None else _default_session_user
 
     def _require_session_user(session_user_id: Any) -> str:
@@ -673,10 +733,12 @@ def build_router(
     def get_deadlines(
         horizon_days: int = 90,
         session_user_id: str = Depends(resolved_auth),
+        user_id: str | None = None,
     ) -> dict[str, Any]:
         uid = _require_session_user(session_user_id)
+        _reject_spoofed_user_id({"user_id": user_id}, uid)
         try:
-            return deadlines_for(uid, horizon_days=horizon_days)
+            return deadlines_for(uid, horizon_days=horizon_days, watches=_current_watches())
         except Exception as exc:
             _raise_http(exc)
             raise
@@ -721,6 +783,8 @@ def build_router(
                 lang=str(body.get("lang", "en")),
                 goal_id=body.get("goal_id"),
                 ledger=target_ledger,
+                resolve_hearing_evidence=resolve_hearing_evidence,
+                resolve_heat_evidence=resolve_heat_evidence,
             )
         except Exception as exc:
             _raise_http(exc)
