@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+from secrets import token_bytes
 
 if __package__:
     from . import verify_summons
@@ -103,18 +104,30 @@ def _evaluate(bundle, resolve_inputs):
 def main():
     parser = argparse.ArgumentParser(description="Score an independently labelled, local OATH history bundle.")
     parser.add_argument("history", type=Path)
+    parser.add_argument("--lead-time", action="store_true", help="Run the offline historical lead-time backtest.")
     args = parser.parse_args()
     try:
         with args.history.open("rb") as stream:
             payload = stream.read(8 * 1024 * 1024 + 1)
         if len(payload) > 8 * 1024 * 1024:
             raise ValueError("Oversized local history bundle.")
-        scores = evaluate_historical_replay(json.loads(payload))
-    except (OSError, KeyError, TypeError, ValueError, RecursionError):
+        bundle = json.loads(payload)
+        if args.lead_time:
+            if bundle.get("origin") != "official_history" or bundle.get("dataset_id") != "jz4z-kudi":
+                raise ValueError("Historical lead time requires an official history bundle.")
+            if __package__:
+                from .playbooks import backtest_historical_lead_time
+            else:
+                from playbooks import backtest_historical_lead_time
+            scores = backtest_historical_lead_time(bundle["frames"], bundle["watches"], bundle["labels"],
+                                                  key_secret=token_bytes(32))
+        else:
+            scores = evaluate_historical_replay(bundle)
+    except (OSError, AttributeError, KeyError, TypeError, ValueError, RecursionError):
         parser.exit(1, "Historical replay rejected: check the bundle schema and provenance.\n")
     # Output only metrics and opaque case IDs.
     print(json.dumps(scores, indent=2))
-    return 0 if scores["verified_precision_gate_passed"] else 1
+    return 0 if args.lead_time or scores["verified_precision_gate_passed"] else 1
 
 
 if __name__ == "__main__":

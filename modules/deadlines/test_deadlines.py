@@ -542,6 +542,23 @@ class OathCollectionTests(unittest.TestCase):
 
 
 class OperationalOathCollectionTests(unittest.TestCase):
+    def test_historical_lead_time_path_with_mocked_captures_stays_offline(self):
+        # These are synthetic contract inputs under a fake fetch boundary.
+        first, later = "2027-01-01T12:00:00Z", "2027-01-02T12:00:00Z"
+        frames = [{"now": day, "snapshot_ref": f"synthetic-test-capture-{index}",
+                   "snapshot": self.collect(day, self.row)} for index, day in enumerate((first, later))]
+        label = {"user_id": self.watch["owner"], "ticket_number": collect_oath.operational_ticket_alias(
+                 self.row["ticket_number"], key_secret=self.secret), "hearing_on": "2027-01-09",
+                 "label_ref": "synthetic-test-label", "labelled_at": later}
+        report = playbooks.backtest_historical_lead_time(frames, [self.watch], [label], key_secret=self.runner_secret)
+        self.assertEqual((report["detected"], report["before_hearing"], report["median_lead_days"]), (1, 1, 8))
+        self.assertFalse(self.database.exists())
+        with self.assertRaisesRegex(ValueError, "distinct recorded captures"):
+            playbooks.backtest_historical_lead_time([frames[0]] * 2, [self.watch], [label], key_secret=self.runner_secret)
+        with self.assertRaisesRegex(ValueError, "traceable"):
+            playbooks.backtest_historical_lead_time(frames, [self.watch], [{**label, "label_ref": None}],
+                                                  key_secret=self.runner_secret)
+
     def test_case_collision_is_rejected_before_protection_hides_it(self):
         with self.assertRaisesRegex(ValueError, "normalization collision"):
             self.collect("2027-01-01T12:00:00Z", self.row,

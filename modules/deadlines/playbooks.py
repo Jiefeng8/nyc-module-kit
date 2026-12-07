@@ -938,22 +938,27 @@ def run_overnight_checks(snapshot, watches, *, now: str, key_secret: bytes, defa
     deadline ID and a reason code. Missing rows in complete coverage yield
     removed; conflicting or insufficient evidence yields needs_review.
     """
-    rows = snapshot.get("oath_rows") if isinstance(snapshot, dict) else None
-    collected_at = _parse_instant(snapshot.get("fetch_started_at")) if isinstance(snapshot, dict) else None
-    clock = _parse_instant(now)
-    if (
-        not isinstance(rows, list) or len(rows) > MAX_OATH_SNAPSHOT_ROWS
-        or snapshot.get("origin") != "official_nyc_open_data" or snapshot.get("dataset_id") != DATASET
-        or snapshot.get("data_class") != PRIVATE_OPERATIONAL or snapshot.get("identifier_scheme") != OPERATIONAL_TICKET_SCHEME
-        or collected_at is None or clock is None or collected_at > clock
-        or any(not isinstance(row, dict) or not PROTECTED_TICKET_PATTERN.fullmatch(_ticket_number(row.get("ticket_number")))
-               or derive_bbl(row) is None for row in rows)
-    ):
+    if not _valid_operational_snapshot(snapshot, _parse_instant(now)):
         raise ValueError("Operational checks require a private OATH snapshot with protected ticket identifiers.")
     if default_notices is not None and not isinstance(default_notices, Mapping):
         raise ValueError("Trusted default notices must be supplied as a keyed mapping.")
     with closing(_open_deadlines()) as connection:
         return _overnight(connection, snapshot, watches, now, key_secret, default_notices, holiday_calendar)
+
+
+def _valid_operational_snapshot(snapshot, clock):
+    if not isinstance(snapshot, dict) or clock is None:
+        return False
+    rows = snapshot.get("oath_rows")
+    collected_at = _parse_instant(snapshot.get("fetch_started_at"))
+    return (
+        isinstance(rows, list) and len(rows) <= MAX_OATH_SNAPSHOT_ROWS
+        and snapshot.get("origin") == "official_nyc_open_data" and snapshot.get("dataset_id") == DATASET
+        and snapshot.get("data_class") == PRIVATE_OPERATIONAL and snapshot.get("identifier_scheme") == OPERATIONAL_TICKET_SCHEME
+        and collected_at is not None and collected_at <= clock
+        and all(isinstance(row, dict) and PROTECTED_TICKET_PATTERN.fullmatch(_ticket_number(row.get("ticket_number")))
+                and derive_bbl(row) is not None for row in rows)
+    )
 
 
 def _event_id(deadline, *, missed):
@@ -1131,13 +1136,63 @@ def _finish_deadline_event(connection, event_id, lease_token, *, delivered, cloc
 
 def backtest_lead_time(frames, watches, labels, *, key_secret: bytes):
     """Score first detection against independently labelled synthetic hearing dates."""
+    frames = tuple(frames)
+    if any(frame["snapshot"].get("origin") != "synthetic" for frame in frames):
+        raise ValueError("This backtest accepts only labelled synthetic snapshots.")
+    return _score_lead_time(frames, watches, labels, key_secret=key_secret, origin="synthetic")
+
+
+def backtest_historical_lead_time(frames, watches, labels, *, key_secret: bytes):
+    """Locally score first detection in consented, independently labelled recorded history.
+
+    The host must verify opaque snapshot and label references against the
+    respective archives and confirm consent for retention and replay.
+    """
+    if not isinstance(frames, list) or not 2 <= len(frames) <= 500:
+        raise ValueError("Historical lead time needs at least two recorded snapshots.")
+    observed_captures, snapshot_refs = set(), set()
+    for frame in frames:
+        if not isinstance(frame, dict):
+            raise ValueError("Invalid historical capture.")
+        now = _parse_instant(frame.get("now"))
+        snapshot = frame.get("snapshot")
+        if not _valid_operational_snapshot(snapshot, now):
+            raise ValueError("Historical lead time requires protected operational snapshots.")
+        source, started, fetched = (_parse_instant(snapshot.get(key)) for key in ("as_of", "fetch_started_at", "fetched_at"))
+        ref = frame.get("snapshot_ref")
+        if (source is None or fetched is None or not source <= started <= fetched <= now
+            or not isinstance(ref, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", ref)):
+            raise ValueError("Historical lead time requires recorded capture clocks and snapshot references.")
+        if fetched in observed_captures or ref in snapshot_refs:
+            raise ValueError("Historical lead time requires distinct recorded captures and references.")
+        observed_captures.add(fetched)
+        snapshot_refs.add(ref)
+    if not isinstance(labels, list) or not 1 <= len(labels) <= 500:
+        raise ValueError("Historical lead time requires independent labels.")
+    identities = set()
+    latest_capture = max(observed_captures).date()
+    for label in labels:
+        if not isinstance(label, dict):
+            raise ValueError("Invalid historical label.")
+        owner, ticket, hearing, ref = (label.get(key) for key in ("user_id", "ticket_number", "hearing_on", "label_ref"))
+        day = parse_sane_date(hearing, today=latest_capture)
+        if (not isinstance(owner, str) or not owner.strip() or not isinstance(ticket, str)
+            or not PROTECTED_TICKET_PATTERN.fullmatch(ticket)
+            or day is None or hearing != day.isoformat() or not isinstance(ref, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", ref) or _parse_instant(label.get("labelled_at")) is None
+            or (owner, ticket, hearing) in identities):
+            raise ValueError("Historical lead time labels must be unique, protected, and traceable.")
+        identities.add((owner, ticket, hearing))
+    return _score_lead_time(frames, watches, labels, key_secret=key_secret, origin="official_history")
+
+
+def _score_lead_time(frames, watches, labels, *, key_secret, origin):
+    watches = tuple(watches)
     detected = {}
     with closing(sqlite3.connect(":memory:")) as connection:
         _initialize_deadlines(connection)
         for frame in sorted(frames, key=lambda item: _parse_instant(item["now"])):
             snapshot, now = frame["snapshot"], frame["now"]
-            if snapshot.get("origin") != "synthetic":
-                raise ValueError("This backtest accepts only labelled synthetic snapshots.")
             for item in _overnight(connection, snapshot, watches, now, key_secret)["changes"]:
                 deadline = item.get("deadline")
                 if deadline is None or deadline["playbook_id"] != NEVER_DEFAULT:
@@ -1151,7 +1206,7 @@ def backtest_lead_time(frames, watches, labels, *, key_secret: bytes):
         if observed is not None:
             lead_days.append((hearing - observed).days)
     return {
-        "origin": "synthetic", "labelled": len(labels), "detected": len(lead_days),
+        "origin": origin, "labelled": len(labels), "detected": len(lead_days),
         "before_hearing": sum(days > 0 for days in lead_days),
         "median_lead_days": median(lead_days) if lead_days else None,
     }
