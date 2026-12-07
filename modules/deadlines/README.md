@@ -23,6 +23,8 @@ Checks NYC OATH hearing summonses against official records, calculates hearing d
 | `test_deadlines.py` | Synthetic verifier, collector, deadline, PDF, and service regressions | Track B |
 | `fixtures/oath_sample.json` | Recorded synthetic OATH-shaped rows and labelled cases | Track B |
 | `test_oath_official_replay.py` | Optional local-only official-record-derived regressions | Track B |
+| `replay.py` | Separate synthetic and independently labelled historical scoring | Track B |
+| `sandbox_adapter.py`, `sandbox_worker.py`, `pdf_render.py` | Host E2B adapter, fixed offline worker and shared PDF renderer | Track B |
 | `demo.py` | Offline loopback preview using the existing cards, ledger, and PDF approval | Demo |
 
 ## Run checks and tests locally
@@ -66,6 +68,11 @@ web shell. The fixture uses its recorded replay clock. Ledger actions and the
 calendar use in-memory state and reset when the server stops. The demo needs
 no live API or external calendar access.
 
+Choose **No matching row** or **Stale fixture** to see an unverifiable result.
+Change the claimed date with **Recorded fixture** selected to see a
+contradiction. Use **Undo reminder** after approval to remove the demo's
+local calendar event.
+
 ## Host integration
 
 Keep the following functions behind the authenticated host. Resolve user IDs,
@@ -96,6 +103,16 @@ bad. Other lots remain usable. Existing lot deadlines age out normally.
 `quality.building_row_limit_reached` counts still-authorized capped lots.
 The optional `NYC_OPEN_DATA_APP_TOKEN` is read from the environment and sent
 only as a header to the official endpoints.
+
+`python modules/deadlines/collect_oath.py --last-successful` inspects the last
+atomically saved public replay file offline. It reports `missing`, `invalid`,
+`stale`, or `available`, with separate publisher and fetch timestamps. A
+failed request leaves the saved file alone. `available` means the saved
+publication is within the freshness window. The saved file always remains
+`public_replay`, and the operational runner rejects it. The shared recorder
+owns operational retention and `source.health` failure reporting. Keep the
+last successful version with its original publisher timestamp and coverage;
+never issue a new coverage attestation or removal based on a failed run.
 
 Provide `default_notices` as the full current mapping for the authorized
 watched scope on each run. In a supplied mapping, omitting a previously known
@@ -170,6 +187,73 @@ resolve it using that exact spelling or a trusted mapping.
 - Supply the packet resolvers, alert routing, and monitoring for stale or
   failed collection. Operational host, scheduler, and external sink
   behavior was not validated by the offline demo.
+
+### E2B execution and sponsor handoff
+
+The module implements a fixed, deterministic E2B worker. Automated tests
+exercise that worker through a mocked SDK boundary. Live E2B execution has
+not been verified. The offline demo and repository tests need no SDK or key.
+
+- Install the owner-approved Python `e2b` SDK in the **host** environment.
+  Configure its host-only `E2B_API_KEY` and set
+  `NYC_DEADLINES_E2B_EVAL_TEMPLATE` and `NYC_DEADLINES_E2B_PDF_TEMPLATE` to
+  immutable IDs for the reviewed `nyc-eval` and `nyc-pdf` templates. Use Linux
+  templates with Python 3.11+ and a writable `/tmp`, with no baked-in keys or
+  project data. The host must verify its pinned SDK supports private traffic,
+  file streaming and request timeouts before enabling the adapter.
+- Invoke `python modules/deadlines/sandbox_adapter.py --live-smoke` only with
+  authorized templates and budget. It starts four fresh jobs for a synthetic
+  check, labelled replay, and the two English PDFs. Each job disables internet
+  and public inbound traffic, uploads only allowlisted pure source files and
+  bounded data, and attempts cleanup on every exit. CPU, memory, file size,
+  SDK calls and sandbox lifetime are bounded. Lifecycle logs contain IDs,
+  timestamps and hashes, with `est_cost` unavailable until the host supplies
+  billing rates. A timed-out create or failed kill relies on the provider TTL.
+- The owner's `verify_report` path authenticates the report and selects its
+  authorized protected OATH snapshot. Call `E2BDeadlines.verify(report, inputs)`
+  with explicit `now`, publisher `as_of`, and a protected `identifier_scheme`.
+  The adapter projects only matching rows, replaces ticket aliases and BBLs
+  with job-local values, and returns a schema-checked `Verification`. Its
+  display row references are ephemeral. The host keeps the trusted evidence
+  reference and attaches the sandbox lifecycle ID separately if needed.
+  On `SandboxError`, report unavailable or unverifiable, emit no verified
+  event, and create no side effects. Never silently rerun on a different
+  dataset. `verify_fixture(case_id)` and `evaluate_synthetic()` use only the
+  checked-in synthetic bundle.
+- Pass `adapter.render_pdf` as `render_in_sandbox` to
+  `approved_packet_pdf(action_id, user_id=..., ledger=..., ...)`. The host
+  must still provide the authorized hearing or heat resolver and trusted
+  clock. The worker receives a projected PDF recipe. The host compares the
+  returned bytes with the approved packet. Failed or mismatched renders must
+  not be delivered. The local renderer remains the explicit offline path.
+- Keep the Track A verified-report event, authenticated approval and Undo,
+  and the owner's Deep Agents pause/resume hook. Use the approved plan hash,
+  authenticated user and ledger receipt, and have the scheduler acknowledge
+  only durable acceptance through the event-bus adapter. Bedrock may help
+  shared intake or explanation under the module-tagged profile. Verification,
+  dates, consent and approvals stay deterministic.
+- The owner deploys the AWS storage adapters. DynamoDB needs conditional
+  updates for consent fences, evidence revisions, action hashes, lease tokens
+  and durable event IDs. S3 stores only authorized digest-bound packet bytes
+  and owner-managed recorder snapshots in private module prefixes. Recheck
+  ownership, consent, approval and freshness before serving a packet. Use the
+  host's IAM, encryption and retention policy. The local SQLite store is the
+  exercised implementation. There is no live DynamoDB, S3 or Bedrock claim.
+
+### Independently labelled historical evaluation
+
+`python modules/deadlines/replay.py <local-history-bundle.json>` scores a
+separate host-reviewed bundle with `origin: "official_history"` and
+`dataset_id: "jz4z-kudi"`. Each of 50–500 unique cases supplies the protected
+report, an independently established `expected_result`, and opaque
+`label_ref` and `labelled_at` evidence. Its `inputs` include protected
+`oath_rows`, `identifier_scheme`, `snapshot_ref`, publisher `as_of`, actual
+`captured_at`, and the replay `now`, in that order. References resolve to
+auditable evidence kept outside Git. The pipeline validates shape and clocks.
+The owner still verifies that the rows, timestamps, and labels are genuine.
+The single local CSV supplies neither longitudinal observations for lead time
+nor independent historical labels. Synthetic scoring, the lead-time replay
+regression, and that CSV's regression suite remain separate.
 
 ## PR #3 review resolution
 
