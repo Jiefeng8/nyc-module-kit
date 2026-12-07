@@ -358,6 +358,19 @@ def approved_packet_pdf(action_id: str, *, user_id: str, ledger: SQLiteLedger | 
     digest = sha256(pdf).hexdigest()
     if digest != payload.get("pdf_sha256") or action.get("plan_id") != f"packet-v2:{digest}":
         raise ValueError("Packet contents changed. Preview and approve a new packet.")
+    _revalidate_packet_evidence(kind, facts, user_id, resolve_heat_evidence, resolve_hearing_evidence, now)
+    if render_in_sandbox is not None:
+        rendered = render_in_sandbox(kind, facts) if lang == "en" else render_in_sandbox(kind, facts, lang=lang)
+        if not isinstance(rendered, bytes) or rendered != pdf:
+            raise ValueError("Sandbox PDF did not match the approved packet.")
+        # A separate sandbox call can outlive authorization. Resolve again
+        # immediately before returning bytes to the authenticated host.
+        _revalidate_packet_evidence(kind, facts, user_id, resolve_heat_evidence, resolve_hearing_evidence, now)
+        return rendered
+    return pdf
+
+
+def _revalidate_packet_evidence(kind, facts, user_id, resolve_heat_evidence, resolve_hearing_evidence, now):
     if kind == "heat_log":
         resolved = _resolve_heat_evidence(resolve_heat_evidence, user_id, facts)
         if _project_facts(kind, resolved, user_id) != facts:
@@ -379,9 +392,3 @@ def approved_packet_pdf(action_id: str, *, user_id: str, ledger: SQLiteLedger | 
                 observed = _parse_instant(fact["fetched_at"])
                 if observed is None or observed > clock or clock - observed > MAX_SNAPSHOT_AGE:
                     raise PermissionError("The approved OATH snapshot is stale or invalid.")
-    if render_in_sandbox is not None:
-        rendered = render_in_sandbox(kind, facts) if lang == "en" else render_in_sandbox(kind, facts, lang=lang)
-        if not isinstance(rendered, bytes) or rendered != pdf:
-            raise ValueError("Sandbox PDF did not match the approved packet.")
-        return rendered
-    return pdf

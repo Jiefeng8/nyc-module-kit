@@ -19,6 +19,24 @@ HEAT = [{"source": "NWS", "fetched_at": NOW, "value": {"outdoor_f": 34}, "replay
 
 
 class LocalizedPacketTests(unittest.TestCase):
+    def test_withdrawal_during_render_denies_pdf_delivery(self):
+        with closing(ledger.SQLiteLedger()) as actions:
+            authorized = True
+
+            def resolve(*_):
+                return HEAT if authorized else None
+
+            def render(kind, facts):
+                nonlocal authorized
+                authorized = False
+                return packets._packet_pdf(kind, facts, "en")
+
+            options = {"ledger": actions, "user_id": "owner", "resolve_heat_evidence": resolve}
+            action = packets.render_packet("heat_log", HEAT, **options)
+            actions.decide(action["action_id"], "approve", plan_hash=action["plan_hash"], user_id="owner")
+            with self.assertRaises(PermissionError):
+                packets.approved_packet_pdf(action["action_id"], render_in_sandbox=render, **options)
+
     def test_approval_binds_language_and_revalidates_before_sandbox_delivery(self):
         def synthetic_outlines(lines, _lang):
             return {char: [600, "0 0 m\n500 0 l\n250 500 l\nh\n"] for char in set("".join(lines) + "…")}
