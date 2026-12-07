@@ -127,7 +127,7 @@
     </div>
     <div id="items"></div>
     <p class="missed-notice" id="missed-notice">
-      You may be able to ask for a new hearing within 75 days of the missed date. OATH decides.
+      If you are the respondent, you may be able to ask for a new hearing within 75 days of the mailing or hand delivery of the default decision. OATH decides.
     </p>
     <div class="actions" id="card-actions">
       <button type="button" class="primary" id="btn-reminder">Add reminder</button>
@@ -301,7 +301,7 @@
         document.getElementById("source-meta").textContent =
           "Source: OATH Hearings Division (jz4z-kudi) \u00b7 as of " + asOf;
         document.getElementById("missed-notice").textContent =
-          "You may be able to ask for a new hearing within 75 days of the missed date. OATH decides.";
+          "If you are the respondent, you may be able to ask for a new hearing within 75 days of the mailing or hand delivery of the default decision. OATH decides.";
 
         var stale = data.status === "stale" || isOathStale(asOf, nowIso);
         var badgesEl = document.getElementById("badges");

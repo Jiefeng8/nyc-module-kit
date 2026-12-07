@@ -51,9 +51,10 @@ class HtmlCardsStaticSafetyTests(unittest.TestCase):
     def test_hearing_html_contains_required_notices_and_buttons(self):
         content = (CARDS_DIR / "hearing.html").read_text(encoding="utf-8")
         self.assertIn(
-            "You may be able to ask for a new hearing within 75 days of the missed date. OATH decides.",
+            cards_render.MISSED_HEARING_NOTICE,
             content,
         )
+        self.assertIn("mailing or hand delivery of the default decision", content)
         self.assertIn("Add reminder", content)
         self.assertIn("Get checklist", content)
         self.assertIn("replayed", content)
@@ -309,6 +310,9 @@ class ServiceWiringTests(unittest.TestCase):
             ("POST", "/grants"),
             ("POST", "/grants/{grant_id}/revoke"),
             ("POST", "/autonomy/pause"),
+            ("GET", "/deadlines"),
+            ("POST", "/playbooks/{playbook_id}/run"),
+            ("POST", "/packets/render"),
         }
         self.assertEqual(set(routes.keys()), expected_routes)
 

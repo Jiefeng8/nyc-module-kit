@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "does": "Checks OATH summons reports, tracks hearing deadlines with tested playbooks, renders cited PDF packets, and runs the shared approval ledger",
   "for": "New Yorkers tracking OATH hearings and every module proposing user-approved actions",
-  "works_alone": "Runs offline with an in-memory ledger, local date playbooks, and saved OATH fixtures",
+  "works_alone": "Runs offline with a local SQLite or in-memory approval ledger, local OATH date playbooks, cited offline PDF packets, and saved OATH fixtures",
   "sponsors": {
     "deepagents": "Plain-language explanations and human-in-the-loop pauses only (never date math)",
     "e2b": "Runs verify_summons, PDF packet rendering, and replay evals with internet off and no keys",
@@ -67,6 +67,36 @@
     {"function": "revoke_grant", "access": "token"},
     {"function": "pause_autonomy", "access": "token"},
     {"function": "undo", "access": "token"}
+  ],
+  "action_levels": {
+    "calendar.create_event": {"tier": "A", "level": 1, "grantable": true, "default_max_per_day": 3},
+    "packet.hearing_checklist": {"tier": "L", "level": 2, "grantable": false},
+    "packet.heat_log": {"tier": "L", "level": 2, "grantable": false},
+    "handoff.open_url": {"tier": "H", "level": 2, "grantable": false},
+    "submit_or_pay": {"tier": "H", "level": 3, "grantable": false, "allowed": false}
+  },
+  "handlers": [
+    "goal.match",
+    "report.verified",
+    "report.contradicted"
+  ],
+  "jobs": [
+    "deadlines.expire_approvals",
+    "deadlines.dispatch_due_events"
+  ],
+  "emits": [
+    "deadline.due",
+    "action.proposed",
+    "action.executed",
+    "action.rejected",
+    "action.undone",
+    "action.expired",
+    "grant.changed",
+    "card.ready"
+  ],
+  "cards": [
+    {"name": "approval", "html": "cards/approval.html", "tool": "list_pending_approvals"},
+    {"name": "hearing", "html": "cards/hearing.html", "tool": "deadlines_for"}
   ],
   "calls": [
     {
