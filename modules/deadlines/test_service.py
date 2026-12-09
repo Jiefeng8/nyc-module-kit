@@ -79,6 +79,131 @@ class ManifestAndSchemasContractTests(unittest.TestCase):
 
 
 class GoalMatchAndVerifiedHandlerTests(unittest.TestCase):
+    def test_on_goal_match_official_freshness_withdrawal_and_consent_filters(self):
+        now = "2026-12-10T15:00:00Z"
+        change = {
+            "change_id": "chg_fresh",
+            "dataset_id": "jz4z-kudi",
+            "change": "new",
+            "observed_at": "2026-12-10T14:00:00Z",
+            "fields": {
+                "ticket_number": "012345678X",
+                "hearing_date": "2027-01-19",
+                "hearing_status": "NEW ISSUANCE",
+            },
+        }
+        subscription = {
+            "sub_id": "sub_fresh",
+            "owner": "u_fresh",
+            "goal_id": "goal_fresh",
+            "key_type": "bbl",
+            "key_value": "1000010001",
+            "sensitive": False,
+            "consent_at": "2026-12-01T00:00:00Z",
+        }
+        invalid_changes = (
+            {"source_updated_at": "2026-12-01T12:00:00Z"},
+            {"source_updated_at": "2026-12-10T16:00:00Z"},
+            {"source_updated_at": "not-a-timestamp"},
+            {"change_id": "   "},
+            {"change": "changed", "changed_fields": "hearing_date"},
+            {"ambiguous": True},
+            {"fields": {**change["fields"], "ambiguous": True}},
+            {"fields": {**change["fields"], "confirmed": False}},
+        )
+        for override in invalid_changes:
+            with self.subTest(change=override):
+                self.assertIsNone(service.on_goal_match(
+                    {"change": {**change, **override}, "subscription": subscription},
+                    ledger_instance=ledger.InMemoryLedger(),
+                    now=now,
+                ))
+
+        # Even an explicitly non-sensitive, unfamiliar key type is OATH data
+        # and needs consent before it can produce a reminder.
+        no_consent = {**subscription, "key_type": "boro_block", "consent_at": None}
+        self.assertIsNone(service.on_goal_match(
+            {"change": change, "subscription": no_consent},
+            ledger_instance=ledger.InMemoryLedger(),
+            now=now,
+        ))
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(
+            os.environ, {"NYC_DEADLINES_DB": str(Path(tmpdir) / "deadlines.sqlite3")}
+        ):
+            playbooks.withdraw_watch_consent("u_fresh", "1000010001", now="2026-12-09T12:00:00Z")
+            # A replayed event carrying the withdrawn consent stays fenced.
+            self.assertIsNone(service.on_goal_match(
+                {"change": change, "subscription": subscription},
+                ledger_instance=ledger.InMemoryLedger(),
+                now=now,
+            ))
+            # A later, explicit renewal is eligible.
+            renewed = {**subscription, "consent_at": "2026-12-10T13:00:00Z"}
+            self.assertIsNotNone(service.on_goal_match(
+                {"change": change, "subscription": renewed},
+                ledger_instance=ledger.InMemoryLedger(),
+                now=now,
+            ))
+
+    def test_on_goal_match_same_day_hearing_time_and_reminder_deduplication(self):
+        now = "2026-12-10T15:00:00Z"  # 10:00 in New York
+        local_ledger = ledger.InMemoryLedger()
+        base_change = {
+            "dataset_id": "jz4z-kudi",
+            "change": "changed",
+            "observed_at": now,
+            "changed_fields": ["hearing_date"],
+            "fields": {
+                "ticket_number": "012345678X",
+                "hearing_status": "RESCHEDULED",
+            },
+        }
+        subscription = {
+            "sub_id": "sub_same_day",
+            "owner": "u_same_day",
+            "key_type": "boro_block",
+            "key_value": "100001",
+            "sensitive": False,
+            "consent_at": "2026-12-01T00:00:00Z",
+        }
+        for hearing_date in ("2026-12-10T09:00:00.000", "2026-12-10T09:59:00.000"):
+            with self.subTest(hearing_date=hearing_date):
+                self.assertIsNone(service.on_goal_match(
+                    {
+                        "change": {**base_change, "change_id": "chg_passed", "fields": {
+                            **base_change["fields"], "hearing_date": hearing_date,
+                        }},
+                        "subscription": subscription,
+                    },
+                    ledger_instance=local_ledger,
+                    now=now,
+                ))
+
+        future = service.on_goal_match(
+            {
+                "change": {**base_change, "change_id": "chg_future", "fields": {
+                    **base_change["fields"], "hearing_date": "2026-12-10T11:00:00.000",
+                }},
+                "subscription": subscription,
+            },
+            ledger_instance=local_ledger,
+            now=now,
+        )
+        replay = service.on_goal_match(
+            {
+                "change": {**base_change, "change_id": "chg_replay", "fields": {
+                    **base_change["fields"], "hearing_date": "2026-12-10T11:00:00.000",
+                }},
+                "subscription": subscription,
+            },
+            ledger_instance=local_ledger,
+            now=now,
+        )
+        self.assertIsNotNone(future)
+        self.assertEqual(replay, future)
+        self.assertEqual(len(local_ledger.actions), 1)
+
     def test_on_goal_match_ignores_non_oath_and_missing_or_expired_consent(self):
         local_ledger = ledger.InMemoryLedger()
         now = "2026-12-10T15:00:00Z"

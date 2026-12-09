@@ -105,6 +105,40 @@ def _ny_day(clock: datetime) -> date | None:
     return (clock - timedelta(hours=4 if spring <= clock < autumn else 5)).date()
 
 
+def hearing_time_has_passed(hearing_date_str: Any, clock: datetime) -> bool:
+    """Return whether a timed OATH hearing has passed in New York local time.
+
+    OATH publishes floating timestamps, so their clock component is interpreted
+    as New York time. Date-only values retain the existing date-level behavior.
+    """
+    if not isinstance(hearing_date_str, str) or "T" not in hearing_date_str:
+        return False
+    try:
+        hearing_local = datetime.fromisoformat(hearing_date_str)
+    except ValueError:
+        return True
+    if hearing_local.tzinfo is not None:
+        return True
+    if clock.tzinfo is None:
+        return True
+    if NEW_YORK is not None:
+        try:
+            local_now = clock.astimezone(NEW_YORK).replace(tzinfo=None)
+        except (OverflowError, ValueError):
+            return True
+    else:
+        instant = clock.astimezone(timezone.utc)
+        if instant.year < 2007:
+            return True
+        march = datetime(instant.year, 3, 8, 7, tzinfo=timezone.utc)
+        november = datetime(instant.year, 11, 1, 6, tzinfo=timezone.utc)
+        spring = march + timedelta(days=(6 - march.weekday()) % 7)
+        autumn = november + timedelta(days=(6 - november.weekday()) % 7)
+        offset = 4 if spring <= instant < autumn else 5
+        local_now = (instant - timedelta(hours=offset)).replace(tzinfo=None)
+    return hearing_local <= local_now
+
+
 def _first_request_due(notice_on: date, calendar: Any) -> date | None:
     """Require a trusted complete legal-holiday calendar for the days consulted."""
     if not isinstance(calendar, Mapping) or not isinstance(calendar.get("holidays"), (list, tuple)):
@@ -673,6 +707,29 @@ def withdraw_watch_consent(user_id: str, bbl: str, *, now: str) -> int:
         return connection.execute(
             "DELETE FROM watch_deadlines WHERE user_id = ? AND bbl = ? AND consent_at <= ?", scope
         ).rowcount
+
+
+def watch_consent_is_withdrawn(user_id: str, bbl: str, consent_at: Any) -> bool:
+    """Check the persisted withdrawal fence for a BBL watch consent timestamp."""
+    if isinstance(consent_at, datetime):
+        consent = consent_at.astimezone(timezone.utc) if consent_at.tzinfo is not None else None
+    else:
+        consent = _parse_instant(consent_at)
+    if (
+        consent is None or not isinstance(user_id, str) or not user_id.strip()
+        or not isinstance(bbl, str) or not re.fullmatch(r"[1-5][0-9]{9}", bbl)
+    ):
+        return True
+    with closing(_open_deadlines()) as connection:
+        row = connection.execute(
+            "SELECT withdrawn_at FROM watch_withdrawals WHERE user_id = ? AND bbl = ?",
+            (user_id, bbl),
+        ).fetchone()
+    if row is None:
+        return False
+    withdrawn = _parse_instant(row[0])
+    # Corrupt persisted fences fail closed.
+    return withdrawn is None or consent <= withdrawn
 
 
 def _summons_hash(secret, ticket):

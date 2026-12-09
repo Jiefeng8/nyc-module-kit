@@ -34,6 +34,8 @@ try:
         reserve_deadline_events,
         reserve_missed_hearing_notifications,
         run_playbook,
+        hearing_time_has_passed,
+        watch_consent_is_withdrawn,
         withdraw_watch_consent,
     )
     from .verify_summons import MASKABLE_TICKET_PATTERN, _lookup_ticket, _parse_instant, verify_summons
@@ -59,6 +61,8 @@ except ImportError:
         reserve_deadline_events,
         reserve_missed_hearing_notifications,
         run_playbook,
+        hearing_time_has_passed,
+        watch_consent_is_withdrawn,
         withdraw_watch_consent,
     )
     from verify_summons import MASKABLE_TICKET_PATTERN, _lookup_ticket, _parse_instant, verify_summons
@@ -66,7 +70,6 @@ except ImportError:
 
 _OATH_DATASET_ID = "jz4z-kudi"
 _OATH_SOURCE_ID = "oath-hearings"
-_SENSITIVE_SUBSCRIPTION_KEYS = frozenset({"summons", "summons_number", "bbl", "bin"})
 _WATCH_PROVIDER: Callable[[], Iterable[dict[str, Any]]] | None = None
 _DEADLINE_EVENT_LEDGER: SQLiteLedger | None = None
 _LOG = logging.getLogger(__name__)
@@ -238,10 +241,17 @@ def on_goal_match(
 
     observed_at = _parse_instant(change.get("observed_at"))
     change_id = change.get("change_id")
-    if not isinstance(change_id, str) or not change_id or observed_at is None:
+    if not isinstance(change_id, str) or not change_id.strip() or observed_at is None:
         return None
+    change_id = change_id.strip()
     if observed_at > now_dt or now_dt - observed_at > MAX_SNAPSHOT_AGE:
         return None
+    for timestamp_field in ("source_updated_at", "as_of", "data_as_of", "fetched_at"):
+        if change.get(timestamp_field) is None:
+            continue
+        official_at = _parse_instant(change[timestamp_field])
+        if official_at is None or official_at > now_dt or now_dt - official_at > MAX_SNAPSHOT_AGE:
+            return None
     if subscription.get("active", True) is not True or any(
         subscription.get(field) is not None for field in ("revoked_at", "withdrawn_at")
     ):
@@ -252,10 +262,17 @@ def on_goal_match(
         if expires_dt is None or expires_dt <= now_dt:
             return None
     key_type = str(subscription.get("key_type") or "").strip().lower()
-    requires_consent = bool(subscription.get("sensitive")) or key_type in _SENSITIVE_SUBSCRIPTION_KEYS
-    if requires_consent:
-        consent_dt = _parse_instant(subscription.get("consent_at"))
-        if consent_dt is None or consent_dt > observed_at:
+    # OATH rows are sensitive regardless of how a matcher labels the key.
+    consent_dt = _parse_instant(subscription.get("consent_at"))
+    if consent_dt is None or consent_dt > observed_at:
+        return None
+    if key_type == "bbl":
+        bbl = str(subscription.get("key_value") or "").strip()
+        try:
+            if watch_consent_is_withdrawn(user_id, bbl, consent_dt):
+                return None
+        except Exception:
+            _LOG.exception("Could not check persisted OATH watch withdrawal; suppressing goal match")
             return None
 
     fields = change.get("fields") if isinstance(change.get("fields"), dict) else {}
@@ -263,6 +280,8 @@ def on_goal_match(
     masked_summons = mask_summons_number(raw_summons)
     change_kind = str(change.get("change") or "").strip().lower()
     if change_kind not in {"new", "changed", "removed"}:
+        return None
+    if change.get("ambiguous") is True or fields.get("ambiguous") is True or fields.get("confirmed") is False:
         return None
     status = _oath_code(fields.get("hearing_status") or fields.get("status"))
     result = _oath_code(fields.get("hearing_result"))
@@ -320,16 +339,23 @@ def on_goal_match(
     if not _confirms_upcoming(status, result):
         return None
     changed_fields = change.get("changed_fields")
-    if change_kind == "changed" and isinstance(changed_fields, list) and not any(
-        field in changed_fields for field in ("hearing_date", "hearing_status", "hearing_result")
-    ):
-        return None
+    if change_kind == "changed" and changed_fields is not None:
+        if not isinstance(changed_fields, list) or not any(
+            field in {"hearing_date", "hearing_status", "hearing_result"}
+            for field in changed_fields if isinstance(field, str)
+        ):
+            return None
 
     ny_today = _ny_day(now_dt)
     if ny_today is None:
         return None
     plan = hearing_plan(fields.get("hearing_date"), today=ny_today)
-    if plan["hearing_on"] == "UNKNOWN" or date.fromisoformat(plan["hearing_on"]) < ny_today:
+    if (
+        plan["hearing_on"] == "UNKNOWN"
+        or date.fromisoformat(plan["hearing_on"]) < ny_today
+        or (date.fromisoformat(plan["hearing_on"]) == ny_today
+            and hearing_time_has_passed(fields.get("hearing_date"), now_dt))
+    ):
         return None
 
     hearing_iso = plan["hearing_on"]
@@ -343,6 +369,13 @@ def on_goal_match(
         "change_id": change_id,
         "sub_id": subscription.get("sub_id"),
     }
+    identity = (
+        user_id,
+        subscription.get("sub_id") or (key_type, subscription.get("key_value")),
+        raw_summons,
+        hearing_iso,
+    )
+    dedupe_key = f"hearing_reminder:{uuid.uuid5(uuid.NAMESPACE_URL, repr(identity)).hex}"
 
     subject = f" for summons {masked_summons}" if raw_summons else ""
     preview = (
