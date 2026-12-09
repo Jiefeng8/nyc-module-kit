@@ -70,8 +70,8 @@
   ],
   "action_levels": {
     "calendar.create_event": {"tier": "A", "level": 1, "grantable": true, "default_max_per_day": 3},
-    "packet.hearing_checklist": {"tier": "L", "level": 2, "grantable": false},
-    "packet.heat_log": {"tier": "L", "level": 2, "grantable": false},
+    "packet.hearing_checklist": {"tier": "L", "level": 0, "grantable": false},
+    "packet.heat_log": {"tier": "L", "level": 0, "grantable": false},
     "handoff.open_url": {"tier": "H", "level": 2, "grantable": false},
     "submit_or_pay": {"tier": "H", "level": 3, "grantable": false, "allowed": false}
   },
@@ -91,6 +91,7 @@
     "action.rejected",
     "action.undone",
     "action.expired",
+    "action.failed",
     "grant.changed",
     "card.ready"
   ],

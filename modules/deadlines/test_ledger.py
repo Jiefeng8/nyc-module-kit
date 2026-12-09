@@ -1,6 +1,7 @@
 """Tests for the SQLite approval ledger, standing permissions, and outbox (Track A). Runs offline."""
 import ast
 from datetime import date, datetime, timedelta, timezone
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -166,6 +167,11 @@ class LedgerTests(unittest.TestCase):
     def test_level3_forbidden_actions_raise_permission_error(self):
         forbidden_cases = [
             ("submit.oath_form", "H"),
+            ("submit_or_pay", "H"),
+            ("submit_form", "A"),
+            ("pay_ticket", "D"),
+            ("grant.submit", "A"),
+            ("case.pay", "A"),
             ("pay.fine", "D"),
             ("government.submit_appeal", "A"),
             ("payment.card", "A"),
@@ -183,6 +189,93 @@ class LedgerTests(unittest.TestCase):
                         now=T0,
                     )
         self.assertEqual(self.ledger.actions, {})
+
+    def test_grant_inputs_are_validated_before_persistence(self):
+        for scope, limits, expiry in [
+            ("scope", {}, None),
+            ({}, "bad", None),
+            ({}, {"max_per_day": 0}, None),
+            ({}, {"max_per_day": True}, None),
+            ({}, {"max_per_day": "2"}, None),
+            ({}, {}, "not-an-iso-date"),
+            ({}, {}, 123),
+        ]:
+            with self.subTest(scope=scope, limits=limits, expiry=expiry):
+                with self.assertRaises(ValueError):
+                    self.ledger.create_grant(
+                        "u1", "calendar.create_event", scope, limits,
+                        expires_at=expiry, now=T0,
+                    )
+        self.assertEqual(self.ledger.list_grants("u1"), [])
+
+    def test_dedupe_retries_keep_expired_attempts_in_audit_history(self):
+        first = self._propose(dedupe_key="hearing-123", ttl_seconds=1)
+        self.assertEqual(self.ledger.expire_stale(now=T0 + timedelta(seconds=2)), 1)
+        retry = self._propose(dedupe_key="hearing-123", now=T0 + timedelta(seconds=3))
+        replay = self._propose(dedupe_key="hearing-123", now=T0 + timedelta(seconds=4))
+        self.assertNotEqual(first["action_id"], retry["action_id"])
+        self.assertEqual(retry["action_id"], replay["action_id"])
+        self.assertEqual(self.ledger.get_action(first["action_id"])["status"], "expired")
+        self.assertEqual(len(self.ledger.actions), 2)
+        with self.assertRaises(ValueError):
+            self._propose(dedupe_key="   ")
+
+    def test_listener_failure_does_not_block_other_listeners(self):
+        received = []
+
+        def broken(_event):
+            raise RuntimeError("listener failed")
+
+        self.ledger.subscribe("demo.event", broken)
+        self.ledger.subscribe("demo.event", received.append)
+        event = self.ledger.emit_event("demo.event", {"value": 1}, now=T0)
+        self.assertEqual(received, [{"value": 1}])
+        self.assertEqual(self.ledger.list_events("demo.event")[0]["event_id"], event["event_id"])
+
+    def test_concurrent_proposals_respect_grant_daily_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "concurrent-ledger.db"
+            first_ledger = SQLiteLedger(db_path)
+            second_ledger = SQLiteLedger(db_path)
+            try:
+                first_ledger.create_grant(
+                    "u1", "calendar.create_event", {}, {"max_per_day": 1}, now=T0
+                )
+                barrier = threading.Barrier(2)
+                results = []
+                errors = []
+
+                def propose(ledger, preview):
+                    try:
+                        barrier.wait(timeout=5)
+                        results.append(ledger.propose_action(
+                            "u1", type="calendar.create_event", tier="A",
+                            payload={"hearing_on": "2027-01-19"}, preview=preview, now=T0,
+                        ))
+                    except Exception as exc:
+                        errors.append(exc)
+
+                threads = [
+                    threading.Thread(target=propose, args=(first_ledger, "first")),
+                    threading.Thread(target=propose, args=(second_ledger, "second")),
+                ]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=10)
+                self.assertEqual(errors, [])
+                self.assertEqual(sum(item["status"] == "executed" for item in results), 1)
+                self.assertEqual(sum(item["status"] == "proposed" for item in results), 1)
+                self.assertEqual(first_ledger.list_grants("u1")[0]["uses"], 1)
+            finally:
+                first_ledger.close()
+                second_ledger.close()
+
+    def test_manifest_declares_packet_level_zero_and_all_action_events(self):
+        manifest = json.loads((Path(__file__).parent / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["action_levels"]["packet.hearing_checklist"]["level"], 0)
+        self.assertEqual(manifest["action_levels"]["packet.heat_log"]["level"], 0)
+        self.assertIn("action.failed", manifest["emits"])
 
     def test_level2_and_outside_ai_never_auto_execute(self):
         self.ledger.create_grant("u1", "calendar.create_event", {}, {"max_per_day": 5}, now=T0)

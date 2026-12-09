@@ -37,7 +37,8 @@ MAX_AUTO_ACTIONS_PER_USER_PER_DAY = 10
 AUTO_PAUSE_UNDO_THRESHOLD = 2
 AUTO_PAUSE_WINDOW_DAYS = 7
 
-FORBIDDEN_ACTION_PREFIXES = ("submit.", "pay.", "government.submit", "payment.")
+FORBIDDEN_ACTION_EXACT = frozenset({"submit_or_pay", "submit_form", "pay_ticket"})
+FORBIDDEN_ACTION_PREFIXES = ("submit.", "pay.", "government.submit", "payment.", "submit_", "pay_")
 _DROP_NAME_FIELDS = frozenset({"respondent_last_name", "respondent_name", "applicant_name", "legalname"})
 _MATERIAL_FACTS_SEP = " | Material facts: "
 
@@ -157,8 +158,34 @@ def _utc_day(dt: datetime) -> str:
 def _is_forbidden_action(action_type: str, tier: str) -> bool:
     if str(tier).strip().upper() == "NEVER":
         return True
-    normalized = action_type.strip().lower()
-    return normalized.startswith(FORBIDDEN_ACTION_PREFIXES)
+    normalized = str(action_type).strip().lower()
+    return (
+        normalized in FORBIDDEN_ACTION_EXACT
+        or normalized.startswith(FORBIDDEN_ACTION_PREFIXES)
+        or normalized.endswith((".submit", ".pay"))
+    )
+
+
+def _validate_grant_inputs(scope: Any, limits: Any, expires_at: Any, now: datetime) -> tuple[dict[str, Any], dict[str, Any], str]:
+    if not isinstance(scope, dict):
+        raise ValueError("Grant scope must be an object")
+    if limits is not None and not isinstance(limits, dict):
+        raise ValueError("Grant limits must be an object")
+    normalized_limits = {"max_per_day": DEFAULT_MAX_PER_GRANT_PER_DAY, **(limits or {})}
+    max_per_day = normalized_limits.get("max_per_day")
+    if not isinstance(max_per_day, int) or isinstance(max_per_day, bool) or max_per_day <= 0:
+        raise ValueError("Grant max_per_day must be a positive integer")
+    if expires_at is None:
+        resolved_expires_at = _iso(now + timedelta(days=DEFAULT_GRANT_DAYS))
+    else:
+        if not isinstance(expires_at, str):
+            raise ValueError("Grant expires_at must be an ISO timestamp")
+        try:
+            parsed_expiry = _parse_iso(expires_at)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Grant expires_at must be a valid ISO timestamp") from exc
+        resolved_expires_at = _iso(parsed_expiry)
+    return scope, normalized_limits, resolved_expires_at
 
 
 def compute_plan_hash(user_id: str, action_type: str, tier: str, payload: dict[str, Any], preview: str) -> str:
@@ -583,7 +610,12 @@ class SQLiteLedger:
             callbacks = list(self._listeners.get(event["topic"], ())) + list(self._listeners.get("*", ()))
         payload_json = json.dumps(event["payload"])
         for callback in callbacks:
-            callback(json.loads(payload_json))
+            try:
+                callback(json.loads(payload_json))
+            except Exception:
+                # Outbox persistence is authoritative; one consumer must not prevent
+                # other in-process listeners from seeing the event.
+                continue
 
     def _emit(self, topic: str, payload: dict[str, Any], *, ts: datetime) -> dict[str, Any]:
         return self.emit_event(topic, payload, now=ts)
@@ -852,6 +884,8 @@ class SQLiteLedger:
             raise PermissionError("We never submit forms or pay anything")
 
         ts = _utc_now(now)
+        if dedupe_key is not None and (not isinstance(dedupe_key, str) or not dedupe_key.strip()):
+            raise ValueError("dedupe_key must be a non-empty string")
         if dedupe_key is None:
             action_id = f"act_{uuid.uuid4().hex[:12]}"
         else:
@@ -865,11 +899,23 @@ class SQLiteLedger:
 
         claimed_auto_lock = False
         with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             if dedupe_key is not None:
-                self._conn.execute("BEGIN IMMEDIATE")
-                existing = self._get_action_row(action_id)
+                existing = self._conn.execute(
+                    "SELECT * FROM actions WHERE action_id = ? OR substr(action_id, 1, length(?)) = ? ORDER BY created_at DESC, action_id DESC LIMIT 1",
+                    (action_id, action_id + "_", action_id + "_"),
+                ).fetchone()
                 if existing is not None:
-                    return self._row_to_action(existing)
+                    existing_action = self._row_to_action(existing)
+                    if existing_action["status"] not in {"expired", "failed"}:
+                        return existing_action
+                    # Keep the old row for audit and create a fresh attempt. The
+                    # transaction lock makes retry numbering safe across instances.
+                    retries = self._conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM actions WHERE substr(action_id, 1, length(?)) = ?",
+                        (action_id + "_", action_id + "_"),
+                    ).fetchone()["cnt"]
+                    action_id = f"{action_id}_{retries + 1}"
 
             matching_grant = None
             if proposed_by == "module":
@@ -1592,9 +1638,8 @@ class SQLiteLedger:
             raise ValueError(f"Standing permissions are only allowed for tier A or S, got {tier!r}")
 
         ts = _utc_now(now)
-        resolved_expires_at = expires_at if expires_at is not None else _iso(ts + timedelta(days=DEFAULT_GRANT_DAYS))
+        scope, merged_limits, resolved_expires_at = _validate_grant_inputs(scope, limits, expires_at, ts)
         grant_id = f"grt_{uuid.uuid4().hex[:12]}"
-        merged_limits = {"max_per_day": DEFAULT_MAX_PER_GRANT_PER_DAY, **(limits or {})}
         scope_copy = json.loads(json.dumps(scope))
 
         with self._lock, self._conn:
