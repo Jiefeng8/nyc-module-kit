@@ -82,11 +82,37 @@ except ZoneInfoNotFoundError:
 
 
 def _ny_day(clock: datetime) -> date | None:
+    local = _ny_wall_clock(clock)
+    return local.date() if local is not None else None
+
+
+def hearing_start_utc(hearing_local: datetime) -> datetime | None:
+    """Resolve a floating NYC time only if it maps to a unique instant."""
+    if hearing_local.tzinfo is not None:
+        return None
+    if NEW_YORK is None and hearing_local.year < 2007:
+        return None
+    try:
+        if NEW_YORK is not None:
+            candidates = {
+                hearing_local.replace(tzinfo=NEW_YORK, fold=fold).astimezone(timezone.utc)
+                for fold in (0, 1)
+            }
+        else:
+            utc = hearing_local.replace(tzinfo=timezone.utc)
+            candidates = {utc + timedelta(hours=hours) for hours in (4, 5)}
+        matches = [candidate for candidate in candidates if _ny_wall_clock(candidate) == hearing_local]
+    except (OverflowError, ValueError):
+        return None
+    return matches[0] if len(matches) == 1 else None
+
+
+def _ny_wall_clock(clock: datetime) -> datetime | None:
     if clock.utcoffset() is None:
         return None
     if NEW_YORK is not None:
         try:
-            return clock.astimezone(NEW_YORK).date()
+            return clock.astimezone(NEW_YORK).replace(tzinfo=None)
         except OverflowError:
             return None
     try:
@@ -102,7 +128,27 @@ def _ny_day(clock: datetime) -> date | None:
     november = datetime(clock.year, 11, 1, 6, tzinfo=timezone.utc)
     spring = march + timedelta(days=(6 - march.weekday()) % 7)
     autumn = november + timedelta(days=(6 - november.weekday()) % 7)
-    return (clock - timedelta(hours=4 if spring <= clock < autumn else 5)).date()
+    return (clock - timedelta(hours=4 if spring <= clock < autumn else 5)).replace(tzinfo=None)
+
+
+def hearing_time_has_passed(hearing_date_str: Any, clock: datetime) -> bool:
+    """Return whether a timed OATH hearing has passed in New York local time.
+
+    OATH publishes floating timestamps, so their clock component is interpreted
+    as New York time. Date-only values retain the existing date-level behavior.
+    """
+    if not isinstance(hearing_date_str, str) or "T" not in hearing_date_str:
+        return False
+    try:
+        hearing_local = datetime.fromisoformat(hearing_date_str)
+    except ValueError:
+        return True
+    if hearing_local.tzinfo is not None:
+        return True
+    if hearing_local.time() == datetime.min.time():
+        return False  # OATH encodes date-only records at midnight.
+    start = hearing_start_utc(hearing_local)
+    return start is None or start <= clock
 
 
 def _first_request_due(notice_on: date, calendar: Any) -> date | None:
@@ -129,7 +175,7 @@ def _first_request_due(notice_on: date, calendar: Any) -> date | None:
     return None
 
 def _open_deadlines() -> sqlite3.Connection:
-    path = Path(os.environ.get("NYC_DEADLINES_DB") or Path.home() / ".nyc-module-kit" / "deadlines.sqlite3")
+    path = _deadlines_db_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     connection = sqlite3.connect(path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
     try:
@@ -139,6 +185,11 @@ def _open_deadlines() -> sqlite3.Connection:
         connection.close()
         raise
     return connection
+
+
+def _deadlines_db_path() -> Path:
+    """Return the configured deadlines database path without opening it."""
+    return Path(os.environ.get("NYC_DEADLINES_DB") or Path.home() / ".nyc-module-kit" / "deadlines.sqlite3")
 
 
 def _initialize_deadlines(connection: sqlite3.Connection) -> None:
@@ -668,6 +719,29 @@ def withdraw_watch_consent(user_id: str, bbl: str, *, now: str) -> int:
         return connection.execute(
             "DELETE FROM watch_deadlines WHERE user_id = ? AND bbl = ? AND consent_at <= ?", scope
         ).rowcount
+
+
+def watch_consent_is_withdrawn(user_id: str, bbl: str, consent_at: Any) -> bool:
+    """Check the persisted withdrawal fence for a BBL watch consent timestamp."""
+    if isinstance(consent_at, datetime):
+        consent = consent_at.astimezone(timezone.utc) if consent_at.tzinfo is not None else None
+    else:
+        consent = _parse_instant(consent_at)
+    if (
+        consent is None or not isinstance(user_id, str) or not user_id.strip()
+        or not isinstance(bbl, str) or not re.fullmatch(r"[1-5][0-9]{9}", bbl)
+    ):
+        return True
+    with closing(_open_deadlines()) as connection:
+        row = connection.execute(
+            "SELECT withdrawn_at FROM watch_withdrawals WHERE user_id = ? AND bbl = ?",
+            (user_id, bbl),
+        ).fetchone()
+    if row is None:
+        return False
+    withdrawn = _parse_instant(row[0])
+    # Corrupt persisted fences fail closed.
+    return withdrawn is None or consent <= withdrawn
 
 
 def _summons_hash(secret, ticket):

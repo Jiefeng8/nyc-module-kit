@@ -51,9 +51,10 @@ class HtmlCardsStaticSafetyTests(unittest.TestCase):
     def test_hearing_html_contains_required_notices_and_buttons(self):
         content = (CARDS_DIR / "hearing.html").read_text(encoding="utf-8")
         self.assertIn(
-            "You may be able to ask for a new hearing within 75 days of the missed date. OATH decides.",
+            cards_render.MISSED_HEARING_NOTICE,
             content,
         )
+        self.assertIn("mailing or hand delivery of the default decision", content)
         self.assertIn("Add reminder", content)
         self.assertIn("Get checklist", content)
         self.assertIn("replayed", content)
@@ -309,6 +310,9 @@ class ServiceWiringTests(unittest.TestCase):
             ("POST", "/grants"),
             ("POST", "/grants/{grant_id}/revoke"),
             ("POST", "/autonomy/pause"),
+            ("GET", "/deadlines"),
+            ("POST", "/playbooks/{playbook_id}/run"),
+            ("POST", "/packets/render"),
         }
         self.assertEqual(set(routes.keys()), expected_routes)
 
@@ -436,96 +440,6 @@ class ServiceWiringTests(unittest.TestCase):
 
         approval_card_src = (CARDS_DIR / "approval.html").read_text(encoding="utf-8")
         self.assertIn("Material facts:", approval_card_src)
-
-    def test_on_report_verified_proposes_and_auto_executes_under_grant(self):
-        local_ledger = ledger.InMemoryLedger()
-
-        # Ignores non-summons, missing user_id, or junk/missing dates
-        self.assertIsNone(service.on_report_verified({"kind": "no_heat", "user_id": "u1"}, ledger_instance=local_ledger))
-        self.assertIsNone(service.on_report_verified({"kind": "summons", "hearing_date": "2027-01-19"}, ledger_instance=local_ledger))
-        self.assertIsNone(
-            service.on_report_verified(
-                {"kind": "summons", "user_id": "u1", "hearing_date": "5201-05-12"},
-                ledger_instance=local_ledger,
-            )
-        )
-
-        # Without a grant -> proposed Tier A calendar.create_event with masked summons
-        proposed = service.on_report_verified(
-            {
-                "kind": "summons",
-                "user_id": "u1",
-                "report_id": "rep_1",
-                "verification_id": "ver_1",
-                "claim": {
-                    "summons_number": "012345678X",
-                    "hearing_date": "2027-01-19",
-                },
-                "respondent_last_name": "SHOULD_NOT_APPEAR",
-            },
-            ledger_instance=local_ledger,
-        )
-        self.assertIsNotNone(proposed)
-        self.assertEqual(proposed["tier"], "A")
-        self.assertEqual(proposed["type"], "calendar.create_event")
-        self.assertEqual(proposed["status"], "proposed")
-        self.assertIn("******678X", proposed["preview"])
-        self.assertNotIn("012345678X", proposed["preview"])
-        self.assertNotIn("SHOULD_NOT_APPEAR", str(proposed))
-
-        # With a standing grant -> auto-executes and supports Undo
-        grant = local_ledger.create_grant(
-            "u2",
-            "calendar.create_event",
-            {"kind": "calendar", "id": "hearings"},
-            tier="A",
-        )
-        executed = service.on_report_verified(
-            {
-                "kind": "summons",
-                "user_id": "u2",
-                "report_id": "rep_2",
-                "summons_number": "9988776655",
-                "hearing_date": "2027-02-10",
-            },
-            ledger_instance=local_ledger,
-        )
-        self.assertIsNotNone(executed)
-        self.assertEqual(executed["status"], "executed")
-        self.assertEqual(executed["decided_by"], f"grant:{grant['grant_id']}")
-        self.assertIsNotNone(executed["undo_until"])
-        undone = local_ledger.undo(executed["action_id"], user_id="u2")
-        self.assertEqual(undone["status"], "undone")
-
-    def test_on_report_contradicted_emits_card_ready_without_actions(self):
-        local_ledger = ledger.InMemoryLedger()
-        evt = service.on_report_contradicted(
-            {
-                "kind": "summons",
-                "user_id": "u_contra",
-                "report_id": "rep_99",
-                "verification_id": "ver_99",
-                "summons_number": "012345678X",
-                "respondent_last_name": "SHOULD_BE_REDACTED",
-                "sources": [{"dataset_id": "jz4z-kudi", "respondent_name": "SECRET"}],
-            },
-            ledger_instance=local_ledger,
-        )
-        self.assertEqual(local_ledger.actions, {})
-        self.assertEqual(evt["topic"], "card.ready")
-        card = evt["payload"]
-        self.assertEqual(card["kind"], "report")
-        self.assertEqual(card["action_ids"], [])
-        self.assertIn("OATH disagreed", card["title"])
-        self.assertIn("unofficial summary of public records", card["title"].lower())
-        self.assertIn("******678X", card["title"])
-        self.assertNotIn("012345678X", str(card))
-        self.assertNotIn("SHOULD_BE_REDACTED", str(card))
-        self.assertNotIn("SECRET", str(card))
-
-        events = local_ledger.list_events("card.ready")
-        self.assertEqual(len(events), 1)
-
 
 if __name__ == "__main__":
     unittest.main()

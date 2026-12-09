@@ -40,6 +40,7 @@ _CALENDAR_ALLOWLIST = frozenset(
         "hearing_on",
         "due_on",
         "prep_by",
+        "all_day",
         "event_start",
         "event_end",
         "start",

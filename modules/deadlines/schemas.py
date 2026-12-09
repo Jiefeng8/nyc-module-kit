@@ -27,6 +27,112 @@ ActionStatus = Literal[
 ]
 
 
+class Fact(TypedDict, total=False):
+    kind: str
+    place: Any
+    value: Any
+    source: str
+    valid_from: str | None
+    valid_to: str | None
+    known_at: str | None
+    fetched_at: str | None
+    raw_hash: str | None
+
+
+class Reply(TypedDict, total=False):
+    answer: Any
+    reason: str
+    as_of: str | None
+    evidence: list[Fact]
+    status: Literal["ok", "unknown", "stale", "rate_limited"]
+
+
+class Change(TypedDict, total=False):
+    change_id: str
+    source_id: str
+    dataset_id: str
+    row_key: str
+    row_hash: str
+    prev_hash: str | None
+    change: Literal["new", "changed", "removed"]
+    observed_at: str
+    source_updated_at: str | None
+    place_keys: list[dict[str, str]]
+    fields: dict[str, Any]
+    changed_fields: list[str]
+    count: int
+    url: str
+
+
+class Subscription(TypedDict, total=False):
+    sub_id: str
+    owner: str
+    goal_id: str | None
+    plan_id: str | None
+    key_type: str
+    key_value: str
+    sensitive: bool
+    consent_at: str | None
+    expires_at: str | None
+
+
+class Playbook(TypedDict, total=False):
+    id: str
+    version: str
+    owner_module: str
+    triggers: list[dict[str, Any]]
+    steps: list[dict[str, Any]]
+    actions: list[dict[str, Any]]
+    cites: list[dict[str, Any]]
+    stale_after_days: int
+    rule_checked_by: str
+    evals: str
+
+
+class LayerSpec(TypedDict, total=False):
+    id: str
+    owner_team: Literal["enroute", "borough-buddy", "deadlines", "home-housing", "owner"]
+    kind: Literal["extrusion", "pins", "polygon", "heat_by_floor", "route_line"]
+    source_tool: str
+    legend: str
+
+
+class Card(TypedDict, total=False):
+    card_id: str
+    user_id: str
+    kind: Literal["alert", "brief_item", "approval", "match", "replan", "done_for_you", "report"]
+    title: str
+    why_mine: str
+    facts: list[dict[str, Any]]
+    action_ids: list[str]
+    priority: int
+    created_at: str
+    dedupe_key: str
+    expires_at: str | None
+    layers: list[LayerSpec]
+    actions: list[Literal["confirm", "contradict", "unsure", "approve"]]
+
+
+class Report(TypedDict, total=False):
+    report_id: str
+    kind: str
+    subject_key: dict[str, str]
+    claim: dict[str, Any]
+    observed_at: str
+    reported_at: str
+    reporter: str
+    channel: Literal["web", "mcp", "voice", "photo", "text", "replay"]
+    media_hash: str | None
+    parse_confidence: float
+    region: Literal["nyc", "nb_test"]
+    state: ReportState
+    replayed: bool
+    origin: Literal["replayed", "builder", "live"]
+    confirmations: dict[str, int]
+    expires_at: str
+    created_at: str
+
+
 class Verification(TypedDict, total=False):
     verification_id: str
     report_id: str

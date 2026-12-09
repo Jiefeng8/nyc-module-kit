@@ -8,7 +8,8 @@ from typing import Any
 STRICT_CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';"
 UNOFFICIAL_NOTICE = "Unofficial summary of public records"
 MISSED_HEARING_NOTICE = (
-    "You may be able to ask for a new hearing within 75 days of the missed date. OATH decides."
+    "If you are the respondent, you may be able to ask for a new hearing within 75 days "
+    "of the mailing or hand delivery of the default decision. OATH decides."
 )
 
 BANNED_PHRASES: tuple[str, ...] = (

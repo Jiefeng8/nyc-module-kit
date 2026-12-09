@@ -16,6 +16,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 from pathlib import Path
 import secrets
 import sqlite3
@@ -37,7 +38,8 @@ MAX_AUTO_ACTIONS_PER_USER_PER_DAY = 10
 AUTO_PAUSE_UNDO_THRESHOLD = 2
 AUTO_PAUSE_WINDOW_DAYS = 7
 
-FORBIDDEN_ACTION_PREFIXES = ("submit.", "pay.", "government.submit", "payment.")
+FORBIDDEN_ACTION_EXACT = frozenset({"submit_or_pay", "submit_form", "pay_ticket"})
+FORBIDDEN_ACTION_PREFIXES = ("submit.", "pay.", "government.submit", "payment.", "submit_", "pay_")
 _DROP_NAME_FIELDS = frozenset({"respondent_last_name", "respondent_name", "applicant_name", "legalname"})
 _MATERIAL_FACTS_SEP = " | Material facts: "
 
@@ -157,8 +159,34 @@ def _utc_day(dt: datetime) -> str:
 def _is_forbidden_action(action_type: str, tier: str) -> bool:
     if str(tier).strip().upper() == "NEVER":
         return True
-    normalized = action_type.strip().lower()
-    return normalized.startswith(FORBIDDEN_ACTION_PREFIXES)
+    normalized = str(action_type).strip().lower()
+    return (
+        normalized in FORBIDDEN_ACTION_EXACT
+        or normalized.startswith(FORBIDDEN_ACTION_PREFIXES)
+        or normalized.endswith((".submit", ".pay"))
+    )
+
+
+def _validate_grant_inputs(scope: Any, limits: Any, expires_at: Any, now: datetime) -> tuple[dict[str, Any], dict[str, Any], str]:
+    if not isinstance(scope, dict):
+        raise ValueError("Grant scope must be an object")
+    if limits is not None and not isinstance(limits, dict):
+        raise ValueError("Grant limits must be an object")
+    normalized_limits = {"max_per_day": DEFAULT_MAX_PER_GRANT_PER_DAY, **(limits or {})}
+    max_per_day = normalized_limits.get("max_per_day")
+    if not isinstance(max_per_day, int) or isinstance(max_per_day, bool) or max_per_day <= 0:
+        raise ValueError("Grant max_per_day must be a positive integer")
+    if expires_at is None:
+        resolved_expires_at = _iso(now + timedelta(days=DEFAULT_GRANT_DAYS))
+    else:
+        if not isinstance(expires_at, str):
+            raise ValueError("Grant expires_at must be an ISO timestamp")
+        try:
+            parsed_expiry = _parse_iso(expires_at)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Grant expires_at must be a valid ISO timestamp") from exc
+        resolved_expires_at = _iso(parsed_expiry)
+    return scope, normalized_limits, resolved_expires_at
 
 
 def compute_plan_hash(user_id: str, action_type: str, tier: str, payload: dict[str, Any], preview: str) -> str:
@@ -545,32 +573,53 @@ class SQLiteLedger:
                 for r in rows
             ]
 
-    def emit_event(self, topic: str, payload: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
-        """Persist an event to the SQLite outbox and notify registered listeners."""
-        return self._emit(topic, payload, ts=_utc_now(now))
-
-    def _emit(self, topic: str, payload: dict[str, Any], *, ts: datetime) -> dict[str, Any]:
-        """Write an event to the SQLite outbox first, then notify registered listeners."""
-        event_id = f"evt_{uuid.uuid4().hex[:12]}"
+    def emit_event(
+        self,
+        topic: str,
+        payload: dict[str, Any],
+        *,
+        now: datetime | None = None,
+        event_id: str | None = None,
+        notify: bool = True,
+    ) -> dict[str, Any]:
+        """Persist an event once. Transactional callers can notify after acknowledging it."""
+        event_id = event_id or f"evt_{uuid.uuid4().hex[:12]}"
         payload_json = json.dumps(payload, sort_keys=True)
-        created_at = _iso(ts)
-        with self._lock:
-            with self._conn:
-                self._conn.execute(
-                    "INSERT INTO events (event_id, topic, payload_json, created_at) VALUES (?, ?, ?, ?)",
-                    (event_id, topic, payload_json, created_at),
-                )
-            callbacks = list(self._listeners.get(topic, ())) + list(self._listeners.get("*", ()))
-
-        for cb in callbacks:
-            cb(json.loads(payload_json))
-
-        return {
+        created_at = _iso(_utc_now(now))
+        with self._lock, self._conn:
+            inserted = self._conn.execute(
+                """INSERT INTO events (event_id, topic, payload_json, created_at) VALUES (?, ?, ?, ?)
+                   ON CONFLICT(event_id) DO NOTHING""",
+                (event_id, topic, payload_json, created_at),
+            ).rowcount
+            if not inserted:
+                row = self._conn.execute("SELECT * FROM events WHERE event_id = ?", (event_id,)).fetchone()
+                topic, payload_json, created_at = row["topic"], row["payload_json"], row["created_at"]
+        event = {
             "event_id": event_id,
             "topic": topic,
             "payload": json.loads(payload_json),
             "created_at": created_at,
         }
+        if inserted and notify:
+            self.notify_event(event)
+        return event
+
+    def notify_event(self, event: dict[str, Any]) -> None:
+        """Deliver an already persisted event to the current in-process listeners."""
+        with self._lock:
+            callbacks = list(self._listeners.get(event["topic"], ())) + list(self._listeners.get("*", ()))
+        payload_json = json.dumps(event["payload"])
+        for callback in callbacks:
+            try:
+                callback(json.loads(payload_json))
+            except Exception:
+                # Outbox persistence is authoritative; one consumer must not prevent
+                # other in-process listeners from seeing the event.
+                logging.getLogger(__name__).exception("Outbox listener failed for topic %s", event["topic"])
+
+    def _emit(self, topic: str, payload: dict[str, Any], *, ts: datetime) -> dict[str, Any]:
+        return self.emit_event(topic, payload, now=ts)
 
     def _emit_card_ready(
         self,
@@ -829,32 +878,55 @@ class SQLiteLedger:
         scope: dict[str, Any] | None = None,
         thread_id: str | None = None,
         now: datetime | None = None,
+        dedupe_key: str | None = None,
     ) -> dict[str, Any]:
         """Record a proposed action; refuse Level-3, auto-execute Level-1 if covered by a live grant."""
         if _is_forbidden_action(type, tier):
             raise PermissionError("We never submit forms or pay anything")
 
         ts = _utc_now(now)
-        action_id = f"act_{uuid.uuid4().hex[:12]}"
+        if dedupe_key is not None and (not isinstance(dedupe_key, str) or not dedupe_key.strip()):
+            raise ValueError("dedupe_key must be a non-empty string")
+        if dedupe_key is None:
+            action_id = f"act_{uuid.uuid4().hex[:12]}"
+        else:
+            identity = json.dumps([user_id, type, dedupe_key])
+            action_id = f"act_{hashlib.sha256(identity.encode()).hexdigest()}"
         payload_copy = json.loads(json.dumps(payload))
         scope_copy = json.loads(json.dumps(scope)) if scope is not None else None
         effective_preview = _enrich_packet_preview(type, payload_copy, preview)
         plan_hash = compute_plan_hash(user_id, type, tier, payload_copy, effective_preview)
         ttl = _iso(ts + timedelta(seconds=ttl_seconds))
 
-        matching_grant: dict[str, Any] | None = None
-        if proposed_by == "module":
-            matching_grant = self._find_matching_grant(
-                user_id=user_id,
-                action_type=type,
-                tier=tier,
-                payload=payload_copy,
-                scope=scope_copy,
-                ts=ts,
-            )
-
         claimed_auto_lock = False
         with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if dedupe_key is not None:
+                existing = self._conn.execute(
+                    """SELECT * FROM actions WHERE action_id = ? OR action_id GLOB ?
+                       ORDER BY rowid DESC LIMIT 1""",
+                    (action_id, action_id + "_*"),
+                ).fetchone()
+                if existing is not None:
+                    existing_action = self._row_to_action(existing)
+                    if existing_action["status"] not in {"expired", "failed"}:
+                        return existing_action
+                    # Keep the old row for audit and create a fresh attempt. The
+                    # transaction lock makes retry numbering safe across instances.
+                    suffix = existing["action_id"][len(action_id):]
+                    attempt = int(suffix[1:]) if suffix else 0
+                    action_id = f"{action_id}_{attempt + 1}"
+
+            matching_grant = None
+            if proposed_by == "module":
+                matching_grant = self._find_matching_grant(
+                    user_id=user_id,
+                    action_type=type,
+                    tier=tier,
+                    payload=payload_copy,
+                    scope=scope_copy,
+                    ts=ts,
+                )
             if matching_grant is not None:
                 try:
                     self._conn.execute(
@@ -1566,9 +1638,8 @@ class SQLiteLedger:
             raise ValueError(f"Standing permissions are only allowed for tier A or S, got {tier!r}")
 
         ts = _utc_now(now)
-        resolved_expires_at = expires_at if expires_at is not None else _iso(ts + timedelta(days=DEFAULT_GRANT_DAYS))
+        scope, merged_limits, resolved_expires_at = _validate_grant_inputs(scope, limits, expires_at, ts)
         grant_id = f"grt_{uuid.uuid4().hex[:12]}"
-        merged_limits = {"max_per_day": DEFAULT_MAX_PER_GRANT_PER_DAY, **(limits or {})}
         scope_copy = json.loads(json.dumps(scope))
 
         with self._lock, self._conn:
