@@ -7,6 +7,8 @@
     {
       "ticket_number": "012345678X",
       "hearing_date": "2027-01-19T00:00:00.000",
+      "hearing_status": "NEW ISSUANCE",
+      "hearing_result": "NONE",
       "violation_location_borough": "BROOKLYN",
       "violation_location_block_no": "01234",
       "violation_location_lot_no": "0001",

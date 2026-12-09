@@ -33,7 +33,9 @@ class Demo:
         fixture = Path(__file__).with_name("fixtures") / "oath_sample.json"
         self.fixture = json.loads(fixture.read_text(encoding="utf-8"))
         self.report = next(case["report"] for case in self.fixture["cases"] if case["fixture_id"] == "sample_verified_1")
+        self.clock = datetime.fromisoformat(self.fixture["now"])
         self.token = secrets.token_urlsafe(32)
+        self.submitted_report = None
         self.verification = None
         self.hearing = None
         self.actions = {}
@@ -41,8 +43,9 @@ class Demo:
     def submit(self, day):
         report = {**self.report, "claim": {**self.report["claim"], "hearing_date": day}}
         self.verification = service.verify_summons(report, self.fixture)
+        self.submitted_report = {**report, "state": self.verification["result"], "user_id": DEMO_USER}
         if self.verification["result"] == "verified":
-            self.hearing = playbooks.hearing_plan(day, today=datetime.fromisoformat(self.fixture["now"]).date())
+            self.hearing = playbooks.hearing_plan(day, today=self.clock.date())
             self.hearing["summons_masked"] = cards_render.mask_summons_number(report["claim"]["summons_number"])
         else:
             self.hearing = None
@@ -53,9 +56,10 @@ class Demo:
             raise ValueError("Submit a verified report before proposing an action.")
         if kind == "reminder":
             action = service.on_report_verified({
-                **self.report, "user_id": DEMO_USER, "hearing_date": self.hearing["hearing_on"],
+                "kind": "summons", "report_id": self.submitted_report["report_id"],
                 "verification_id": self.verification["verification_id"],
-            }, ledger_instance=self.ledger)
+            }, ledger_instance=self.ledger, now=self.clock, report_resolver=self.resolve_report,
+                allow_synthetic_replay=True)
         else:
             evidence, _ = self.resolve_hearing_evidence(DEMO_USER, [])
             action = packets.render_packet("hearing_checklist", evidence, user_id=DEMO_USER, ledger=self.ledger,
@@ -63,6 +67,23 @@ class Demo:
         if not action:
             raise ValueError("The module could not propose that action.")
         self.actions[kind] = action["action_id"]
+
+    def resolve_report(self, report_id, verification_id):
+        if (self.submitted_report is None or self.submitted_report["report_id"] != report_id
+            or self.verification["verification_id"] != verification_id or self.verification["result"] != "verified"):
+            return None
+        ticket = self.submitted_report["claim"]["summons_number"]
+        rows = [row for row in self.fixture["oath_rows"] if row.get("ticket_number") == ticket]
+        if len(rows) != 1:
+            return None
+        return {
+            "report": self.submitted_report,
+            "verification": self.verification,
+            "hearing": {
+                "origin": self.fixture["origin"], "dataset_id": self.verification["sources"][0]["dataset_id"],
+                "as_of": self.fixture["as_of"], "row": rows[0],
+            },
+        }
 
     def resolve_hearing_evidence(self, owner, _requested):
         if owner != DEMO_USER or not self.hearing or self.verification["result"] != "verified":
@@ -93,7 +114,7 @@ class Demo:
         if self.hearing:
             parts.append(card_content(cards_render.render_hearing_html(
                 [self.hearing], replayed=True, as_of=self.fixture["as_of"],
-                now=datetime.fromisoformat(self.fixture["now"]))))
+                now=self.clock)))
             for kind, label in (("reminder", "hearing reminder"), ("checklist", "checklist PDF")):
                 action = self.action(kind)
                 if action is None:
@@ -163,7 +184,8 @@ def handler_for(demo):
                     action_id = demo.actions[command.removeprefix("approve-")]
                     if fields["action"][0] != action_id:
                         return self.reply(409, b"The preview changed. Return to the demo and review the new action.")
-                    demo.ledger.decide(action_id, "approve", plan_hash=fields["hash"][0], user_id=DEMO_USER)
+                    demo.ledger.decide(action_id, "approve", plan_hash=fields["hash"][0], user_id=DEMO_USER,
+                                       now=demo.clock if command == "approve-reminder" else None)
                 else:
                     return self.reply(400, b"Unknown demo action.")
             except (KeyError, PermissionError, ValueError):

@@ -31,6 +31,7 @@ try:
         deadlines_for as _playbooks_deadlines_for,
         dispatch_deadline_event,
         hearing_plan,
+        hearing_start_utc,
         reserve_deadline_events,
         reserve_missed_hearing_notifications,
         run_playbook,
@@ -38,7 +39,7 @@ try:
         watch_consent_is_withdrawn,
         withdraw_watch_consent,
     )
-    from .verify_summons import MASKABLE_TICKET_PATTERN, _lookup_ticket, _parse_instant, verify_summons
+    from .verify_summons import CHECK_ID, MASKABLE_TICKET_PATTERN, _lookup_ticket, _parse_instant, verify_summons
 except ImportError:
     import playbooks as _playbooks
     from cards_render import (
@@ -58,6 +59,7 @@ except ImportError:
         deadlines_for as _playbooks_deadlines_for,
         dispatch_deadline_event,
         hearing_plan,
+        hearing_start_utc,
         reserve_deadline_events,
         reserve_missed_hearing_notifications,
         run_playbook,
@@ -65,7 +67,7 @@ except ImportError:
         watch_consent_is_withdrawn,
         withdraw_watch_consent,
     )
-    from verify_summons import MASKABLE_TICKET_PATTERN, _lookup_ticket, _parse_instant, verify_summons
+    from verify_summons import CHECK_ID, MASKABLE_TICKET_PATTERN, _lookup_ticket, _parse_instant, verify_summons
 
 
 _OATH_DATASET_ID = "jz4z-kudi"
@@ -397,71 +399,147 @@ def on_goal_match(
     )
 
 
-def on_report_verified(
-    payload: dict[str, Any],
-    *,
-    ledger_instance: Any = None,
-    now: str | datetime | date | None = None,
-) -> dict[str, Any] | None:
-    """Propose a Tier-A hearing reminder when a summons report with a sane hearing_date is verified."""
+_REPORT_RESOLVER: Callable[[str, str], dict[str, Any] | None] | None = None
+
+
+def configure_report_resolver(resolver: Callable[[str, str], dict[str, Any] | None] | None) -> None:
+    """Register the host's trusted resolver for saved report and verification evidence."""
+    global _REPORT_RESOLVER
+    _REPORT_RESOLVER = resolver
+
+
+def _resolve_report_evidence(
+    payload: dict[str, Any], resolver: Any, now: datetime, *,
+    result: str, official_status: str, allow_synthetic_replay: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]] | None:
     if not isinstance(payload, dict) or payload.get("kind") != "summons":
         return None
-    user_id = payload.get("user_id")
+    report_id, verification_id = payload.get("report_id"), payload.get("verification_id")
+    if not isinstance(report_id, str) or not report_id.strip() or not isinstance(verification_id, str) or not verification_id.strip():
+        return None
+    lookup = resolver if resolver is not None else _REPORT_RESOLVER
+    if not callable(lookup):
+        return None
+    try:
+        record = lookup(report_id, verification_id)
+    except Exception:
+        return None
+    if not isinstance(record, dict):
+        return None
+    report, verification = record.get("report"), record.get("verification")
+    if not isinstance(report, dict) or not isinstance(verification, dict):
+        return None
+    if (report.get("report_id") != report_id or report.get("kind") != "summons"
+        or verification.get("verification_id") != verification_id or verification.get("report_id") != report_id):
+        return None
+    user_id = report.get("user_id")
     if not isinstance(user_id, str) or not user_id.strip():
         return None
+    signals = {"check_id": CHECK_ID, "official_status": official_status, "result": result}
+    if report.get("state") != result or any(verification.get(key) != value for key, value in signals.items()):
+        return None
+    signals.update(state=result, subject_key=report.get("subject_key"))
+    if any(key in payload and payload[key] != value for key, value in signals.items()):
+        return None
 
+    hearing = record.get("hearing")
+    if not isinstance(hearing, dict) or hearing.get("dataset_id") != _OATH_DATASET_ID:
+        return None
+    origin = hearing.get("origin")
+    if origin != "official_nyc_open_data" and not (
+        allow_synthetic_replay and origin == "synthetic" and report.get("replayed") is True
+    ):
+        return None
+    row, as_of = hearing.get("row"), _parse_instant(hearing.get("as_of"))
+    ran_at = _parse_instant(verification.get("ran_at"))
+    if not isinstance(row, dict) or as_of is None or ran_at is None or not as_of <= ran_at <= now:
+        return None
+    if now - as_of > MAX_SNAPSHOT_AGE:
+        return None
+
+    # Recheck the exact summons, BBL when applicable, and date against the cited row.
+    recomputed = verify_summons(report, {
+        "oath_rows": [row], "as_of": hearing["as_of"], "now": verification["ran_at"],
+        "identifier_scheme": hearing.get("identifier_scheme"),
+    })
+    if recomputed["report_id"] != report_id or recomputed["result"] != result:
+        return None
+    citation = recomputed["sources"][0]
+    sources = verification.get("sources")
+    if not isinstance(sources, list):
+        return None
+    oath_sources = [source for source in sources if isinstance(source, dict) and source.get("dataset_id") == _OATH_DATASET_ID]
+    if len(oath_sources) != 1:
+        return None
+    source = oath_sources[0]
+    if source.get("row_ref") != citation["row_ref"] or _parse_instant(source.get("as_of")) != as_of:
+        return None
+    # Construct the projection from the verifier's fixed label, masked reference,
+    # and validated timestamp. No other source or row fields go to the ledger.
+    if origin == "synthetic":
+        citation = {**citation, "replayed": True}
+    return report, verification, row, citation
+
+
+def _report_summons_label(row: dict[str, Any]) -> str:
+    ticket = _lookup_ticket(row.get("ticket_number"))
+    return mask_summons_number(ticket) if MASKABLE_TICKET_PATTERN.fullmatch(ticket) else "on file"
+
+
+def on_report_verified(
+    payload: dict[str, Any], *, ledger_instance: Any = None,
+    now: str | datetime | date | None = None, report_resolver: Any = None,
+    allow_synthetic_replay: bool = False,
+) -> dict[str, Any] | None:
+    """Create a reminder only from a trusted, verified, eligible summons report."""
     try:
         now_dt = _resolve_now_utc(now)
     except (ValueError, OverflowError):
         return None
+    resolved = _resolve_report_evidence(
+        payload, report_resolver, now_dt, result="verified", official_status="agrees",
+        allow_synthetic_replay=allow_synthetic_replay,
+    )
+    if resolved is None:
+        return None
+    report, verification, row, citation = resolved
+    if not _confirms_upcoming(_oath_code(row.get("hearing_status")), _oath_code(row.get("hearing_result"))):
+        return None
     ny_today = _ny_day(now_dt)
     if ny_today is None:
         return None
-
-    claim = payload.get("claim") if isinstance(payload.get("claim"), dict) else {}
-    raw_hearing_date = payload.get("hearing_date") or claim.get("hearing_date")
+    raw_hearing_date = row["hearing_date"]
     plan = hearing_plan(raw_hearing_date, today=ny_today)
-    if plan["hearing_on"] == "UNKNOWN":
+    if plan["hearing_on"] == "UNKNOWN" or date.fromisoformat(plan["hearing_on"]) < ny_today:
         return None
-
-    subject_key = payload.get("subject_key") if isinstance(payload.get("subject_key"), dict) else {}
-    raw_summons = (
-        payload.get("summons_number")
-        or claim.get("summons_number")
-        or (subject_key.get("value") if subject_key.get("type") in ("summons", "summons_number") else None)
-    )
-    masked_summons = mask_summons_number(None if raw_summons is None else str(raw_summons))
     hearing_iso = plan["hearing_on"]
-    prep_by = plan["prep_by"]
-    scope = payload.get("scope") or {"kind": "calendar", "id": "hearings"}
-
-    action_payload: dict[str, Any] = redact_third_party_names(
-        {
-            "kind": "hearing_reminder",
-            "hearing_on": hearing_iso,
-            "due_on": hearing_iso,
-            "prep_by": prep_by,
-            "summons_masked": masked_summons,
-            "report_id": payload.get("report_id"),
-            "verification_id": payload.get("verification_id"),
-        }
+    hearing_local = datetime.fromisoformat(raw_hearing_date)
+    # OATH uses both date strings and floating midnight placeholders for date-only rows.
+    all_day = hearing_local.time() == datetime.min.time()
+    masked_summons = _report_summons_label(row)
+    action_payload = {
+        "kind": "hearing_reminder", "hearing_on": hearing_iso, "due_on": hearing_iso,
+        "prep_by": plan["prep_by"], "summons_masked": masked_summons,
+        "report_id": report["report_id"], "verification_id": verification["verification_id"],
+        "evidence": [citation], "all_day": all_day,
+    }
+    if not all_day:
+        hearing_start = hearing_start_utc(hearing_local)
+        if hearing_start is None or hearing_start <= now_dt:
+            return None
+        action_payload["event_start"] = hearing_start.isoformat().replace("+00:00", "Z")
+    outside_ai = (
+        report.get("proposed_by") == "outside_ai" or report.get("origin") == "outside_ai"
+        or report.get("channel") == "mcp"
     )
-    if date.fromisoformat(hearing_iso) >= ny_today:
-        action_payload["event_start"] = f"{hearing_iso}T09:00:00Z"
-
-    preview = (
-        f"Add OATH hearing reminder for summons {masked_summons} on {hearing_iso} "
-        "(unofficial summary of public records)"
-    )
+    preview = f"Add OATH hearing reminder for summons {masked_summons} on {hearing_iso} (unofficial summary of public records)"
     target_ledger = ledger_instance if ledger_instance is not None else DEFAULT_LEDGER
+    hearing_key = action_payload.get("event_start", hearing_iso)
     return target_ledger.propose_action(
-        user_id,
-        type="calendar.create_event",
-        tier="A",
-        payload=action_payload,
-        preview=preview,
-        goal_id=payload.get("goal_id"),
-        scope=scope,
+        report["user_id"].strip(), type="calendar.create_event", tier="A", payload=action_payload,
+        preview=preview, scope={"kind": "calendar", "id": "hearings"}, now=now_dt,
+        proposed_by="outside_ai" if outside_ai else "module",
+        dedupe_key=f"report_verified:{report['report_id']}:{hearing_key}",
     )
 
 
@@ -469,51 +547,46 @@ def on_report_contradicted(
     payload: dict[str, Any],
     *,
     ledger_instance: Any = None,
-) -> dict[str, Any]:
+    now: str | datetime | date | None = None,
+    report_resolver: Any = None,
+) -> dict[str, Any] | None:
     """Surface a disagreement card when OATH disagrees with a report (never proposes/executes)."""
-    safe_payload = redact_third_party_names(payload if isinstance(payload, dict) else {})
-    claim = safe_payload.get("claim") if isinstance(safe_payload.get("claim"), dict) else {}
-    subject_key = safe_payload.get("subject_key") if isinstance(safe_payload.get("subject_key"), dict) else {}
-    raw_summons = (
-        safe_payload.get("summons_number")
-        or claim.get("summons_number")
-        or (subject_key.get("value") if subject_key.get("type") in ("summons", "summons_number") else None)
+    try:
+        ts = _resolve_now_utc(now)
+    except (ValueError, OverflowError):
+        return None
+    resolved = _resolve_report_evidence(
+        payload, report_resolver, ts, result="contradicted", official_status="disagrees",
     )
-    masked_summons = mask_summons_number(None if raw_summons is None else str(raw_summons))
-    ts = datetime.now(timezone.utc)
-    card_id = f"crd_{uuid.uuid4().hex[:12]}"
-    report_id = safe_payload.get("report_id")
-
-    title = (
-        f"OATH disagreed on summons {masked_summons} (unofficial summary of public records)"
-        if raw_summons
-        else "OATH disagreed with report (unofficial summary of public records)"
-    )
-    facts_raw = safe_payload.get("facts") or safe_payload.get("sources") or []
-    facts_clean = redact_third_party_names(facts_raw) if isinstance(facts_raw, list) else []
+    if resolved is None:
+        return None
+    report, verification, row, citation = resolved
+    user_id = report["user_id"].strip()
+    report_id = report["report_id"]
+    masked_summons = _report_summons_label(row)
+    card_key = uuid.uuid5(uuid.NAMESPACE_URL, repr(("report_contradicted", user_id, report_id))).hex
+    dedupe_key = f"report_contradicted:{card_key}"
 
     card: dict[str, Any] = {
-        "card_id": card_id,
-        "user_id": str(safe_payload.get("user_id") or "unknown"),
+        "card_id": f"crd_{card_key[:12]}",
+        "user_id": user_id,
         "kind": "report",
-        "title": title,
+        "title": f"OATH disagreed on summons {masked_summons} (unofficial summary of public records)",
         "why_mine": (
             "OATH Hearings Division record disagreed with the submitted report "
             "(unofficial summary of public records)."
         ),
-        "facts": facts_clean,
+        "facts": [citation],
         "action_ids": [],
         "priority": 1,
         "created_at": ts.isoformat().replace("+00:00", "Z"),
-        "dedupe_key": f"report:{report_id or card_id}",
+        "dedupe_key": dedupe_key,
+        "report_id": report_id,
+        "verification_id": verification["verification_id"],
     }
-    if report_id is not None:
-        card["report_id"] = report_id
-    if safe_payload.get("verification_id") is not None:
-        card["verification_id"] = safe_payload["verification_id"]
 
     target_ledger = ledger_instance if ledger_instance is not None else DEFAULT_LEDGER
-    return target_ledger.emit_event("card.ready", card, now=ts)
+    return target_ledger.emit_event("card.ready", card, now=ts, event_id=dedupe_key)
 
 
 handlers = {
@@ -954,6 +1027,7 @@ __all__ = [
     "withdraw_watch_consent",
     "dispatch_due_deadline_events",
     "configure_watch_provider",
+    "configure_report_resolver",
     "on_goal_match",
     "on_report_verified",
     "on_report_contradicted",

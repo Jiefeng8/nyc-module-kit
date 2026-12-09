@@ -354,26 +354,6 @@ class GoalMatchAndVerifiedHandlerTests(unittest.TestCase):
         self.assertNotIn("012345678X", str(card))
         self.assertNotIn("SECRET_NAME", str(card))
 
-    def test_on_report_verified_uses_ny_timezone_and_hearing_plan(self):
-        local_ledger = ledger.InMemoryLedger()
-        # At 04:30 UTC in summer, NYC is already on July 20 even without tzdata.
-        with patch.object(playbooks, "NEW_YORK", None):
-            act = service.on_report_verified(
-                {
-                    "kind": "summons",
-                    "user_id": "u_ny",
-                    "report_id": "rep_ny",
-                    "summons_number": "012345678X",
-                    "hearing_date": "2027-07-19",
-                },
-                ledger_instance=local_ledger,
-                now="2027-07-20T04:30:00Z",
-            )
-        self.assertIsNotNone(act)
-        self.assertEqual(act["payload"]["hearing_on"], "2027-07-19")
-        self.assertEqual(act["payload"]["prep_by"], "2027-07-12")
-        self.assertNotIn("event_start", act["payload"])
-
 
 class ScheduledDispatchAndRouterTests(unittest.TestCase):
     def test_aware_clock_rejects_naive_values(self):

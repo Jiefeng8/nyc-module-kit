@@ -1,12 +1,13 @@
 """Tests for the SQLite approval ledger, standing permissions, and outbox (Track A). Runs offline."""
 import ast
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import uuid
 
 from cards_render import approval_text_fallback
@@ -19,6 +20,7 @@ from ledger import (
 )
 from ledger_executors import LedgerExecutorRegistry, PINNED_HANDOFF_URLS
 import service
+from test_reports import report_event, saved_report
 
 T0 = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
 
@@ -895,9 +897,16 @@ class LedgerTests(unittest.TestCase):
 
     def test_end_to_end_summons_verified_grant_undo_autopause_and_card_decide(self):
         uid = f"e2e_user_{uuid.uuid4().hex[:8]}"
-        hearing_1 = (date.today() + timedelta(days=20)).isoformat()
-        hearing_2 = (date.today() + timedelta(days=25)).isoformat()
-        hearing_3 = (date.today() + timedelta(days=30)).isoformat()
+        self.enterContext(patch("ledger._utc_now", side_effect=lambda now=None: now or T0))
+
+        def verified_report(days_ahead):
+            record = saved_report(
+                uid, T0, report_id=f"rep_{uid}_{days_ahead}", verification_id=f"ver_{uid}_{days_ahead}",
+                hearing_date=(T0.date() + timedelta(days=days_ahead)).isoformat(),
+            )
+            return service.on_report_verified(
+                report_event(record), now=T0, report_resolver=lambda _rid, _vid: record,
+            )
 
         # 1. User creates standing permission for calendar.create_event in hearings scope
         grant = service.create_grant(
@@ -909,16 +918,7 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(grant["scope"], {"kind": "calendar", "id": "hearings"})
 
         # 2. First verified summons -> auto-executes -> real cal_ event + done_for_you card -> undo deletes it
-        act1 = service.on_report_verified(
-            {
-                "kind": "summons",
-                "user_id": uid,
-                "report_id": f"rep_{uid}_1",
-                "verification_id": f"ver_{uid}_1",
-                "summons_number": "012345678X",
-                "hearing_date": hearing_1,
-            }
-        )
+        act1 = verified_report(20)
         self.assertIsNotNone(act1)
         self.assertEqual(act1["status"], "executed")
         self.assertEqual(act1["grant_id"], grant["grant_id"])
@@ -940,16 +940,7 @@ class LedgerTests(unittest.TestCase):
         self.assertNotIn(cal_id_1, DEFAULT_LEDGER.executor_registry.calendar_events)
 
         # 3. Second verified summons -> auto-executes -> undo triggers 2-undos-in-7-days auto-pause
-        act2 = service.on_report_verified(
-            {
-                "kind": "summons",
-                "user_id": uid,
-                "report_id": f"rep_{uid}_2",
-                "verification_id": f"ver_{uid}_2",
-                "summons_number": "012345678X",
-                "hearing_date": hearing_2,
-            }
-        )
+        act2 = verified_report(25)
         self.assertIsNotNone(act2)
         self.assertEqual(act2["status"], "executed")
         cal_id_2 = act2["receipt"]["external_id"]
@@ -971,16 +962,7 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(len(paused_events), 1)
 
         # 4. Third verified summons -> falls back to proposed -> card nonce + fallback + card_decide + replay guard
-        act3 = service.on_report_verified(
-            {
-                "kind": "summons",
-                "user_id": uid,
-                "report_id": f"rep_{uid}_3",
-                "verification_id": f"ver_{uid}_3",
-                "summons_number": "012345678X",
-                "hearing_date": hearing_3,
-            }
-        )
+        act3 = verified_report(30)
         self.assertIsNotNone(act3)
         self.assertEqual(act3["status"], "proposed")
 

@@ -15,7 +15,8 @@ Checks NYC OATH hearing summonses against official records, calculates hearing d
 | `ledger_executors.py` | Ledger-only local offline executors (`cal_`, `file_`, `log_`, `draft_`, pinned `handoff.open_url`) and Undo | Track A |
 | `cards_render.py` | Stdlib card sanitization, summons masking, freshness checks, and plain-text fallbacks | Track A |
 | `cards/approval.html` + `cards/hearing.html` | Self-contained MCP App HTML cards with strict CSP and zero network calls | Track A |
-| `test_cards.py` | Tests for HTML card safety, text fallbacks, FastAPI router, and report handlers | Track A |
+| `test_cards.py` | Tests for HTML card safety, text fallbacks, and FastAPI router | Track A |
+| `test_reports.py` | Tests for report evidence, reminder eligibility, and the demo approval flow | Shared |
 | `verify_summons.py` | Pure function that checks a summons report against OATH rows | Track B |
 | `playbooks.py` | Plain-code date rules (Never Default + 75-day missed-hearing window) | Track B |
 | `packets.py` | Builds cited PDF packets (`hearing_checklist`, `heat_log`) | Track B |
@@ -62,9 +63,9 @@ Propose the reminder, then approve it to create an event in the demo's local
 app calendar. You can also propose, approve, and open a cited checklist PDF.
 
 The preview uses the existing hearing and approval HTML fallbacks with a local
-web shell. The fixture uses its recorded replay clock. Ledger actions and the
-calendar use in-memory state and reset when the server stops. The demo needs
-no live API or external calendar access.
+web shell. The reminder proposal and decision use the fixture's recorded replay
+clock. Ledger actions and the calendar reset when the server stops. The demo
+needs no live API or external calendar access.
 
 ## Host integration
 
@@ -86,6 +87,44 @@ with `configure_watch_provider(provider, event_ledger=ledger)` before enabling
 the dispatch job. The same provider supplies authorized watches to
 `GET /deadlines`. Pass the host's packet evidence resolvers to `build_router`
 to enable factual hearing checklists and heat logs over HTTP.
+
+### Summons report resolver
+
+Install a server-side `configure_report_resolver(resolver)` before dispatching
+`report.verified` and `report.contradicted`. The resolver receives
+`(report_id, verification_id)` and returns `None` for missing or unauthorized
+evidence. The event supplies those IDs and `kind="summons"`. If present,
+`subject_key`, `check_id`, `official_status`, `result`, and `state` must match
+the saved records. The handlers take ownership, proposer origin, and hearing
+details from the resolver. Event fields such as `user_id`, `scope`, and
+`hearing_date` have no effect on them.
+
+| Resolver return key | Required trusted data |
+|---|---|
+| `report` | The saved report with matching `report_id`, `kind="summons"`, its current `state`, the authenticated owner's `user_id`, and the original summons identity and hearing-date claim accepted by `verify_summons`. Use `proposed_by="outside_ai"` for an outside AI. The handler also treats saved `origin="outside_ai"` and `channel="mcp"` as requiring manual approval. |
+| `verification` | The saved `verify_summons` result with matching `report_id` and `verification_id`, `check_id="deadlines.summons@0.1.0"`, `ran_at`, and one OATH citation in `sources` with dataset `jz4z-kudi`, the verifier's `row_ref`, and the source `as_of`. Verified reminders require `result="verified"` and `official_status="agrees"`. Disagreement cards require `result="contradicted"` and `official_status="disagrees"`. |
+| `hearing` | The cited row from the same trusted snapshot, wrapped as `{origin, dataset_id, as_of, row}`. Supply `origin="official_nyc_open_data"` and `dataset_id="jz4z-kudi"`. The row includes `ticket_number`, `hearing_date`, and the violation location fields when checking a BBL subject. For reminder eligibility it also supplies `hearing_status` and `hearing_result` if recorded. Carry the snapshot's `identifier_scheme` when used for protected tickets. |
+
+Resolve and authorize the exact snapshot row in the host. Withhold missing,
+ambiguous, or conflicting rows. The handlers recheck the report against the
+row and bind it to the saved citation. The source snapshot time must equal the
+citation's `as_of` and be at most 48 hours old at dispatch. The verification
+must have run between that snapshot time and dispatch. Use timezone-bearing
+timestamps for both. The local demo alone opts
+into `allow_synthetic_replay=True` for the recorded synthetic row it serves.
+
+Reminders require `NEW ISSUANCE` or `RESCHEDULED` with a blank or `NONE`
+result. A `RESCHEDULED` row can also retain the previous `DEFAULTED` result.
+Date-only rows and floating midnight placeholders yield all-day reminders that
+remain eligible through the New York hearing date. An explicit floating time
+is interpreted in `America/New_York` and must resolve to one future instant.
+The ledger deduplicates concurrent reminder deliveries by owner, report, and
+hearing occurrence (the all-day date or UTC start instant), including rechecks
+with different verification IDs.
+Disagreement cards contain the fixed OATH citation and no actions, and dedupe
+by owner and report.
+
+### Operational collection
 
 Operational pages default to 85 rows and allow an explicit size of 1–200.
 A run is limited to 100 lots, 10,000 rows per lot, 1,000 page requests before

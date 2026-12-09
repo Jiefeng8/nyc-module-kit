@@ -81,7 +81,33 @@ except ZoneInfoNotFoundError:
     NEW_YORK = None
 
 
-def _ny_local(clock: datetime) -> datetime | None:
+def _ny_day(clock: datetime) -> date | None:
+    local = _ny_wall_clock(clock)
+    return local.date() if local is not None else None
+
+
+def hearing_start_utc(hearing_local: datetime) -> datetime | None:
+    """Resolve a floating NYC time only if it maps to a unique instant."""
+    if hearing_local.tzinfo is not None:
+        return None
+    if NEW_YORK is None and hearing_local.year < 2007:
+        return None
+    try:
+        if NEW_YORK is not None:
+            candidates = {
+                hearing_local.replace(tzinfo=NEW_YORK, fold=fold).astimezone(timezone.utc)
+                for fold in (0, 1)
+            }
+        else:
+            utc = hearing_local.replace(tzinfo=timezone.utc)
+            candidates = {utc + timedelta(hours=hours) for hours in (4, 5)}
+        matches = [candidate for candidate in candidates if _ny_wall_clock(candidate) == hearing_local]
+    except (OverflowError, ValueError):
+        return None
+    return matches[0] if len(matches) == 1 else None
+
+
+def _ny_wall_clock(clock: datetime) -> datetime | None:
     if clock.utcoffset() is None:
         return None
     if NEW_YORK is not None:
@@ -105,11 +131,6 @@ def _ny_local(clock: datetime) -> datetime | None:
     return (clock - timedelta(hours=4 if spring <= clock < autumn else 5)).replace(tzinfo=None)
 
 
-def _ny_day(clock: datetime) -> date | None:
-    local = _ny_local(clock)
-    return local.date() if local is not None else None
-
-
 def hearing_time_has_passed(hearing_date_str: Any, clock: datetime) -> bool:
     """Return whether a timed OATH hearing has passed in New York local time.
 
@@ -126,8 +147,8 @@ def hearing_time_has_passed(hearing_date_str: Any, clock: datetime) -> bool:
         return True
     if hearing_local.time() == datetime.min.time():
         return False  # OATH encodes date-only records at midnight.
-    local_now = _ny_local(clock)
-    return local_now is None or hearing_local <= local_now
+    start = hearing_start_utc(hearing_local)
+    return start is None or start <= clock
 
 
 def _first_request_due(notice_on: date, calendar: Any) -> date | None:
