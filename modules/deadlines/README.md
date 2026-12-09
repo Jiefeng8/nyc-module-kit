@@ -23,6 +23,8 @@ Checks NYC OATH hearing summonses against official records, calculates hearing d
 | `test_deadlines.py` | Synthetic verifier, collector, deadline, PDF, and service regressions | Track B |
 | `fixtures/oath_sample.json` | Recorded synthetic OATH-shaped rows and labelled cases | Track B |
 | `test_oath_official_replay.py` | Optional local-only official-record-derived regressions | Track B |
+| `replay.py` | Separate synthetic and independently labelled historical scoring | Track B |
+| `sandbox_adapter.py`, `sandbox_worker.py`, `pdf_render.py` | Host E2B adapter, fixed offline worker and shared PDF renderer | Track B |
 | `demo.py` | Offline loopback preview using the existing cards, ledger, and PDF approval | Demo |
 
 ## Run checks and tests locally
@@ -56,7 +58,7 @@ Python's `zoneinfo`.
 ## Local demo
 
 Run `python modules/deadlines/demo.py` from the repository root and open the
-printed loopback URL. Submit the prefilled synthetic summons report to see
+printed loopback URL. Submit the default synthetic summons report to see
 the verification source, replay label, hearing date, and prepare-by date.
 Propose the reminder, then approve it to create an event in the demo's local
 app calendar. You can also propose, approve, and open a cited checklist PDF.
@@ -65,6 +67,13 @@ The preview uses the existing hearing and approval HTML fallbacks with a local
 web shell. The fixture uses its recorded replay clock. Ledger actions and the
 calendar use in-memory state and reset when the server stops. The demo needs
 no live API or external calendar access.
+
+Choose **No matching row** or **Stale fixture** to see an unverifiable result.
+Override the claimed date with **Recorded fixture** selected to see a
+contradiction. **Urgent hearing simulation** shows an overdue preparation
+date for a hearing still ahead. **Recorded reschedule** uses the revised
+hearing date from its fixture. Reject a proposed reminder to leave the demo
+calendar empty, or approve one and use **Undo reminder** to remove its event.
 
 ## Host integration
 
@@ -89,9 +98,33 @@ transport error, dataset-wide row limit, normalization collision, or source
 publication change rejects the snapshot. The recorder or scheduler should
 surface those failures and partial coverage. A date filter is pending an
 explicit coverage contract because filtering can hide conflicting revisions.
+An `invalid_page` result discards the entire lot, including valid rows from
+its other pages. This avoids acting on an incomplete picture of conflicting
+tickets, at the cost of suppressing new findings for that lot when one row is
+bad. Other lots remain usable. Existing lot deadlines age out normally.
 `quality.building_row_limit_reached` counts still-authorized capped lots.
 The optional `NYC_OPEN_DATA_APP_TOKEN` is read from the environment and sent
 only as a header to the official endpoints.
+
+`python modules/deadlines/collect_oath.py --last-successful` inspects the last
+atomically saved public replay file offline. It reports `missing`, `invalid`,
+`stale`, or `available`, with separate publisher and fetch timestamps. A
+failed request leaves the saved file alone. `available` means the saved
+publication is within the freshness window. The saved file always remains
+`public_replay`, and the operational runner rejects it. The shared recorder
+owns operational retention and `source.health` failure reporting. Keep the
+last successful version with its original publisher timestamp and coverage;
+never issue a new coverage attestation or removal based on a failed run.
+
+Provide `default_notices` as the full current mapping for the authorized
+watched scope on each run. In a supplied mapping, omitting a previously known
+key or setting it to `None` withdraws its evidence. Use `{}` only after a
+successful lookup that confirms no current notices. Omit the argument or
+pass `None` when the lookup is unavailable. A stored deadline for the same
+confirmed default keeps its original freshness limit. No new notice deadline
+or missing-notice alert is queued from the unavailable input, and revised or
+conflicting OATH evidence can still withhold an obsolete deadline. The runner
+returns `notice_snapshot_status: "unavailable"` when this affects a default.
 
 ## Deadline state and delivery guarantees
 
@@ -137,6 +170,14 @@ references, and verify outstanding leases and withdrawal fences. Existing
 aliases cannot be reversed. Confirm that an authorized source can supply
 the original identifiers or a trusted mapping before planning migration.
 
+`operational_ticket_alias` hashes case-sensitive ticket text. When matching
+user input to a known canonical uppercase OATH record, preserve leading
+zeros, trim outer whitespace, remove only the supported 4-3-3 ASCII spaces,
+and uppercase the ASCII suffix before hashing with the collector key. Do not
+remove arbitrary punctuation or normalize existing protected identifiers.
+Where an older protected key was minted from a different source spelling,
+resolve it using that exact spelling or a trusted mapping.
+
 ### Remaining integration limits
 
 - Assign an owner for the reviewed legal-holiday calendar and its coverage.
@@ -148,6 +189,128 @@ the original identifiers or a trusted mapping before planning migration.
 - Supply the packet resolvers, alert routing, and monitoring for stale or
   failed collection. Operational host, scheduler, and external sink
   behavior was not validated by the offline demo.
+
+### E2B execution and sponsor handoff
+
+The module implements a fixed, deterministic E2B worker. Automated tests
+exercise that worker through a mocked SDK boundary. A live E2B run on
+synthetic input was recorded on December 7, 2026; see the
+[Track B validation record](TRACK_B_VALIDATION.md) for evidence. The offline
+demo and repository tests need no SDK or key.
+
+- Install the audited SDK in the **host** environment with
+  `python -m pip install e2b==2.67.1`.
+  Configure its host-only `E2B_API_KEY` and set
+  `NYC_DEADLINES_E2B_EVAL_TEMPLATE` and `NYC_DEADLINES_E2B_PDF_TEMPLATE` to
+  immutable IDs for the reviewed `nyc-eval` and `nyc-pdf` templates. The
+  adapter refuses SDKs that lack explicit outbound and public-ingress controls.
+- Invoke `python modules/deadlines/sandbox_adapter.py --live-smoke` only with
+  authorized templates and budget. It starts four fresh jobs for a synthetic
+  check, labelled replay, and the two English PDFs. Each job disables internet
+  and public inbound traffic, uploads only allowlisted pure source files and
+  bounded data, and attempts cleanup on every exit. CPU, memory, file size,
+  SDK calls and sandbox lifetime are bounded. Lifecycle logs contain IDs,
+  timestamps and hashes, with `est_cost` unavailable until the host supplies
+  billing rates. A timed-out create or failed kill relies on the provider TTL.
+- The owner's `verify_report` path authenticates the report and selects its
+  authorized protected OATH snapshot. Call `E2BDeadlines.verify(report, inputs)`
+  with explicit `now`, publisher `as_of`, and a protected `identifier_scheme`.
+  The adapter projects only matching rows, replaces ticket aliases and BBLs
+  with job-local values, and returns a schema-checked `Verification`. Its
+  display row references are ephemeral. The host keeps the trusted evidence
+  reference. The result's host-generated `sandbox_run_id` matches the
+  lifecycle log's `job_id`.
+  On `SandboxError`, report unavailable or unverifiable, emit no verified
+  event, and create no side effects. Never silently rerun on a different
+  dataset. `verify_fixture(case_id)` and `evaluate_synthetic()` use only the
+  checked-in synthetic bundle.
+- Pass `adapter.render_pdf` as `render_in_sandbox` to
+  `approved_packet_pdf(action_id, user_id=..., ledger=..., ...)`. The host
+  must still provide the authorized hearing or heat resolver and trusted
+  clock. The worker receives a projected PDF recipe. The host compares the
+  returned bytes with the approved packet. Failed or mismatched renders must
+  not be delivered. The local renderer remains the explicit offline path.
+- Keep the Track A verified-report event, authenticated approval and Undo,
+  and the owner's Deep Agents pause/resume hook. Use the approved plan hash,
+  authenticated user and ledger receipt, and have the scheduler acknowledge
+  only durable acceptance through the event-bus adapter. Bedrock may help
+  shared intake or explanation under the module-tagged profile. Verification,
+  dates, consent and approvals stay deterministic.
+- The owner deploys the AWS storage adapters. DynamoDB needs conditional
+  updates for consent fences, evidence revisions, action hashes, lease tokens
+  and durable event IDs. S3 stores only authorized digest-bound packet bytes
+  and owner-managed recorder snapshots in private module prefixes. Recheck
+  ownership, consent, approval and freshness before serving a packet. Use the
+  host's IAM, encryption and retention policy. The local SQLite store is the
+  exercised implementation. There is no live DynamoDB, S3 or Bedrock claim.
+
+For authorized template owners, build from the reviewed Dockerfile and pin
+the resulting Linux image by registry digest. Review the image for Python
+3.11+, a non-root runtime user, a writable `/tmp`, and the absence of keys,
+project data and startup scripts. Use an owner-approved registry and team.
+In the authorized build environment, create the two role templates as follows,
+substituting the approved image references and recording the returned IDs.
+
+```python
+from e2b import Template
+
+images = {
+    "nyc-eval:deadlines-v1": "<approved-eval-image>@sha256:<digest>",
+    "nyc-pdf:deadlines-v1": "<approved-pdf-image>@sha256:<digest>",
+}
+for name, image in images.items():
+    result = Template.build(Template().from_image(image), name=name,
+                            cpu_count=2, memory_mb=1024)
+    print(name, result.template_id)
+```
+
+Configure the returned immutable IDs on the host and keep the registry digest
+and build records alongside them. Give the job templates no IAM identities,
+credentials, MCP servers or shared volumes. Run the smoke test before enabling
+live routing. The renderer supports English, Spanish and Simplified Chinese
+hearing checklists and heat logs. Translated copy still needs bilingual legal
+review, the approval UI must surface the translation review flag, and the
+owner and Track A must coordinate before enabling delivery on the shared
+template.
+
+| Requirement | Status | Remaining integration |
+|---|---|---|
+| Verification, Never Default, missed-hearing guidance, privacy fences, deadline events, consent withdrawal | Implemented and tested locally | Owner routes authenticated reports, consent, overnight jobs, alerts, and durable bus acceptance. Chris coordinates shared hearing-card wording and respondent policy. |
+| Synthetic scores and poisoned reports | Implemented and tested locally | 50 synthetic cases, with 15 verified, 16 contradicted and 19 unverifiable. Precision and recall are 100% for each state. The 12 poisoned pairs exercise local guardrails. Owner adds them to the shared attack suite. |
+| Publisher snapshot replay | Implemented and tested locally | Three optional official-record-derived regression checks use the December 7 export. The checks do not supply independent labels or longitudinal history. |
+| Independent historical scores and lead time | Blocked by missing data | CLI and simulation are tested offline. Owner supplies the reviewed evidence below. |
+| E2B verification, synthetic replay and English hearing/heat PDFs | Implemented; live-tested on synthetic input | Host routing, production template IDs, and lifecycle log monitoring remain. |
+| Shared multilingual PDF rendering | Implemented; live-tested on synthetic input | Bilingual legal review remains. Surface the translation review flag in the approval UI; owner and Track A coordinate before enabling shared-template delivery. |
+| Live OATH operations and retained snapshots | Requires host integration | Track B tests bounded collection and fallback offline. Owner supplies the recorder, consent lookup, storage and `source.health` monitoring. Prior live 429/503 errors remain unverified this session. |
+| Deep Agents, Bedrock, DynamoDB and S3 | Requires host integration | Owner wires interrupt/resume and checkpoints, module-tagged inference with caps, durable conditional writes, and private artifact storage. The demo exercises the local ledger and calendar. |
+
+### Independently labelled historical evaluation
+
+`python modules/deadlines/replay.py <local-history-bundle.json>` scores a
+separate host-reviewed bundle with `origin: "official_history"` and
+`dataset_id: "jz4z-kudi"`. Each of 50–500 unique cases supplies the protected
+report, an independently established `expected_result`, and opaque
+`label_ref` and `labelled_at` evidence. Its `inputs` include protected
+`oath_rows`, `identifier_scheme`, `snapshot_ref`, publisher `as_of`, actual
+`captured_at`, and the replay `now`, in that order. References resolve to
+auditable evidence kept outside Git. The pipeline validates shape and clocks.
+The owner still verifies that the rows, timestamps, and labels are genuine.
+Use `python modules/deadlines/replay.py --lead-time <local-lead-time-bundle.json>`
+for first detection under historical overnight rules. The bundle has
+`origin: "official_history"`, `dataset_id: "jz4z-kudi"`, authorized `watches`,
+`frames` with `snapshot_ref`, replay `now`, and `snapshot`, and `labels` with
+`user_id`, protected `ticket_number`, `hearing_on`, `label_ref`, and `labelled_at`.
+Supply at least two distinct actual captures in the collector's private
+operational format, with original `as_of`, `fetch_started_at`, `fetched_at`,
+coverage, and the same protected identifier scheme across captures and labels.
+Use archived consent and independently documented hearing dates covering
+the observation window. Keep the bundle outside Git. The replay writes only
+to an in-memory database and reports first detection and median lead time.
+Delivery timing requires separate durable delivery receipts.
+
+The single local CSV supplies official-record-derived regression coverage.
+Independent scores require the labelled history bundle and lead-time evidence
+requires repeated captures. Both remain pending.
 
 ## PR #3 review resolution
 
@@ -172,6 +335,9 @@ separate integration target.
 | Raw and protected scheme mismatches | Fixed | Known mismatches have an explicit error. Hosts must declare the scheme for protected data because different protected formats can look alike. |
 | Multiple identifier schemes and secret rotation | Deferred with reason | Existing formats and secrets remain stable. Rotating without a consent-scoped migration risks lost deadlines and duplicate or suppressed notices. See Identifier lifecycle. |
 | Older inactive record overrides a newer grant | Fixed | A later valid grant wins. Equal-time, unorderable, and recorded withdrawals remain fail-closed. |
+| Latest review: omitted notice input can resemble a withdrawal | Fixed | `None` means the feed is unavailable, while a supplied mapping replaces the whole authorized notice set. Regressions cover withdrawal, freshness, and superseding OATH evidence. |
+| Latest review: canonical spelling before operational hashing | Fixed | See Identifier lifecycle. The existing case-sensitive alias scheme and protected keys remain unchanged. |
+| Latest review: a malformed row can suppress a whole lot | Deferred with reason | `invalid_page` isolates the lot. Publishing only its readable rows could hide conflicting rows for the same ticket. |
 | Operational collection with no consenting owner | Fixed | Empty owner sets are excluded before fetching. The recorder rechecks both consent and publisher revision before returning. |
 | Repeat defaults on one summons | Fixed | Existing deduplication matches the specification's once-per-summons deadline card. The regression checks the second default does not create a duplicate. Changing that contract requires a product decision. |
 | Building watchers may not be respondents | Requires coordination | Agree on audience and role validation before exposing person-specific guidance. The building watch alone proves no respondent relationship. |

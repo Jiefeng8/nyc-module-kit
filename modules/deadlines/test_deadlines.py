@@ -27,68 +27,13 @@ import ledger
 import packets
 import playbooks
 import service
+from replay import REPLAY_STATES, _replay_inputs, _score_replay, evaluate_historical_replay, evaluate_synthetic_replay
 import verify_summons
 
 FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "oath_sample.json"
 SYNTHETIC_SPRING_FILING_CALENDAR = {
     "valid_from": "2027-03-15", "valid_through": "2027-04-09", "holidays": [],
 }
-REPLAY_STATES = ("verified", "contradicted", "unverifiable")
-VERIFIED_PRECISION_THRESHOLD = 0.90
-
-
-def _replay_inputs(bundle, case):
-    return {**{key: bundle[key] for key in ("oath_rows", "as_of", "now")}, **case.get("inputs", {})}
-
-
-def _score_replay(outcomes):
-    """Score expected rows versus actual columns, keeping undefined ratios explicit."""
-    matrix = {expected: dict.fromkeys(REPLAY_STATES, 0) for expected in REPLAY_STATES}
-    for expected, actual in outcomes:
-        matrix[expected][actual] += 1
-    precision, recall = {}, {}
-    for state in REPLAY_STATES:
-        correct = matrix[state][state]
-        predicted = sum(row[state] for row in matrix.values())
-        labelled = sum(matrix[state].values())
-        precision[state] = correct / predicted if predicted else None
-        recall[state] = correct / labelled if labelled else None
-    verified_precision = precision["verified"]
-    return {
-        "confusion_matrix_expected_by_actual": matrix,
-        "replay_precision": precision,
-        "replay_recall": recall,
-        "verified_precision_threshold": VERIFIED_PRECISION_THRESHOLD,
-        "verified_precision_gate_passed": (
-            verified_precision is not None and verified_precision >= VERIFIED_PRECISION_THRESHOLD
-        ),
-    }
-
-
-def evaluate_synthetic_replay(bundle):
-    """Run the labelled synthetic suite. Official history requires a separate run."""
-    if bundle.get("origin") != "synthetic":
-        raise ValueError("This evaluation harness accepts only the labelled synthetic bundle.")
-    cases = bundle["cases"]
-    ids = [case["fixture_id"] for case in cases]
-    if len(cases) < 50 or len(set(ids)) != len(cases):
-        raise ValueError("Synthetic replay requires at least 50 uniquely labelled cases.")
-    outcomes, mismatches = [], []
-    for case in cases:
-        inputs = _replay_inputs(bundle, case)
-        expected = case["expected_result"]
-        if expected not in REPLAY_STATES or verify_summons._parse_instant(inputs["now"]) is None:
-            raise ValueError(f"Invalid label or missing replay clock in {case['fixture_id']}.")
-        actual = verify_summons.verify_summons(case["report"], inputs)["result"]
-        if actual not in REPLAY_STATES:
-            raise ValueError(f"Invalid verifier state in {case['fixture_id']}.")
-        outcomes.append((expected, actual))
-        if actual != expected:
-            mismatches.append({"fixture_id": case["fixture_id"], "expected": expected, "actual": actual})
-    return {
-        "origin": "synthetic", "official_historical_replay_evaluated": False,
-        "n_cases": len(cases), **_score_replay(outcomes), "mismatches": mismatches,
-    }
 
 
 class VerifySummonsTests(unittest.TestCase):
@@ -319,6 +264,17 @@ class VerifySummonsTests(unittest.TestCase):
 
 
 class ReplayEvaluationTests(unittest.TestCase):
+    def test_historical_evaluator_rejects_synthetic_or_unobserved_inputs(self):
+        with self.assertRaisesRegex(ValueError, "official OATH history"):
+            evaluate_historical_replay(self.bundle)
+        # Exercise the provenance gate using a deliberately incomplete bundle.
+        candidate = {"origin": "official_history", "dataset_id": "jz4z-kudi", "cases": []}
+        for index in range(50):
+            candidate["cases"].append({"fixture_id": f"schema-test-{index}", "expected_result": "unverifiable",
+                                       "inputs": {"as_of": "2026-12-01T00:00:00Z", "now": "2026-12-02T00:00:00Z"}})
+        with self.assertRaisesRegex(ValueError, "provenance references"):
+            evaluate_historical_replay(candidate)
+
     def setUp(self):
         self.bundle = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
 
@@ -461,8 +417,13 @@ class OathCollectionTests(unittest.TestCase):
         self.assertFalse(set(snapshot["oath_rows"][0]) & set(collect_oath.LOCATION_FIELDS))
         with TemporaryDirectory() as directory:
             path = Path(directory) / "public.json"
+            self.assertEqual(collect_oath.read_last_public_snapshot(path)["status"], "missing")
             collect_oath._write_fixture(path, snapshot)
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), snapshot)
+            inspection_time = (datetime.fromisoformat(snapshot["fetched_at"]) + timedelta(days=3)).isoformat()
+            cached = collect_oath.read_last_public_snapshot(path, now=inspection_time)
+            self.assertEqual(cached, {"status": "stale", "snapshot": snapshot})
+            self.assertEqual(collect_oath.read_last_public_snapshot(path, now="2024-12-01T00:00:00Z")["status"], "invalid")
             raw_row = {**snapshot["oath_rows"][0], "ticket_number": "0000000000"}
             with self.assertRaisesRegex(ValueError, "public replay"):
                 collect_oath._write_fixture(path, {**snapshot, "oath_rows": [raw_row]})
@@ -473,6 +434,8 @@ class OathCollectionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "public replay"):
                     collect_oath._write_fixture(path, invalid)
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), snapshot)
+            path.write_text('{"token": "fake-private-value"}', encoding="utf-8")
+            self.assertEqual(collect_oath.read_last_public_snapshot(path), {"status": "invalid", "snapshot": None})
 
     def test_duplicate_conflict_and_invalid_rows(self):
         row = {"ticket_number": "0000000001", "hearing_date": "2027-01-19"}
@@ -579,6 +542,57 @@ class OathCollectionTests(unittest.TestCase):
 
 
 class OperationalOathCollectionTests(unittest.TestCase):
+    def test_historical_lead_time_path_with_mocked_captures_stays_offline(self):
+        # These are synthetic contract inputs under a fake fetch boundary.
+        first, later = "2027-01-01T12:00:00Z", "2027-01-02T12:00:00Z"
+        frames = [{"now": day, "snapshot_ref": f"synthetic-test-capture-{index}",
+                   "snapshot": self.collect(day, self.row)} for index, day in enumerate((first, later))]
+        label = {"user_id": self.watch["owner"], "ticket_number": collect_oath.operational_ticket_alias(
+                 self.row["ticket_number"], key_secret=self.secret), "hearing_on": "2027-01-09",
+                 "label_ref": "synthetic-test-label", "labelled_at": later}
+        report = playbooks.backtest_historical_lead_time(frames, [self.watch], [label], key_secret=self.runner_secret)
+        self.assertEqual((report["detected"], report["before_hearing"], report["median_lead_days"]), (1, 1, 8))
+        self.assertFalse(self.database.exists())
+        with self.assertRaisesRegex(ValueError, "distinct recorded captures"):
+            playbooks.backtest_historical_lead_time([frames[0]] * 2, [self.watch], [label], key_secret=self.runner_secret)
+        with self.assertRaisesRegex(ValueError, "traceable"):
+            playbooks.backtest_historical_lead_time(frames, [self.watch], [{**label, "label_ref": None}],
+                                                  key_secret=self.runner_secret)
+
+    def test_historical_lead_time_uses_consent_archived_at_each_capture(self):
+        first, later = "2027-01-01T12:00:00Z", "2027-01-03T12:00:00Z"
+        withdrawn = {**self.watch, "active": False, "withdrawn_at": "2027-01-02T12:00:00Z"}
+        other_watch = {**self.watch, "owner": "other-owner"}
+        later_row = {**self.row, "ticket_number": "000000042B"}
+        frames = [
+            {"now": first, "snapshot_ref": "test-capture-first", "snapshot": self.collect(first, self.row),
+             "watches": [self.watch]},
+            {"now": later, "snapshot_ref": "test-capture-later",
+             "snapshot": self.collect(later, later_row, watches=[withdrawn, other_watch]),
+             "watches": [withdrawn, other_watch]},
+        ]
+        labels = [{"user_id": self.watch["owner"], "ticket_number": collect_oath.operational_ticket_alias(
+                   row["ticket_number"], key_secret=self.secret), "hearing_on": "2027-01-09",
+                   "label_ref": f"test-label-{index}", "labelled_at": later}
+                  for index, row in enumerate((self.row, later_row))]
+
+        report = playbooks.backtest_historical_lead_time(frames, None, labels, key_secret=self.runner_secret)
+
+        self.assertEqual((report["labelled"], report["detected"], report["median_lead_days"]), (2, 1, 8))
+        bundle = self.database.with_name("synthetic-history.json")
+        bundle.write_text(json.dumps({"origin": "official_history", "dataset_id": "jz4z-kudi",
+                                      "frames": frames, "labels": labels}), encoding="utf-8")
+        cli = Path(__file__).with_name("replay.py")
+        output = subprocess.run([sys.executable, str(cli), "--lead-time", str(bundle)],
+                                capture_output=True, check=True, text=True, timeout=10)
+        self.assertEqual(json.loads(output.stdout), report)
+        self.assertFalse(self.database.exists())
+        with self.assertRaisesRegex(ValueError, "shared and per-capture consent"):
+            playbooks.backtest_historical_lead_time(frames, [self.watch], labels, key_secret=self.runner_secret)
+        del frames[1]["watches"]
+        with self.assertRaisesRegex(ValueError, "consent for each capture"):
+            playbooks.backtest_historical_lead_time(frames, None, labels, key_secret=self.runner_secret)
+
     def test_case_collision_is_rejected_before_protection_hides_it(self):
         with self.assertRaisesRegex(ValueError, "normalization collision"):
             self.collect("2027-01-01T12:00:00Z", self.row,
@@ -634,7 +648,7 @@ class OperationalOathCollectionTests(unittest.TestCase):
         self.database = Path(directory) / "deadlines.sqlite3"
         self.enterContext(patch.dict(os.environ, {"NYC_DEADLINES_DB": str(self.database)}))
 
-    def collect(self, now, *rows):
+    def collect(self, now, *rows, watches=None):
         at = datetime.fromisoformat(now)
         metadata = {"rowsUpdatedAt": int(at.timestamp())}
 
@@ -650,7 +664,9 @@ class OperationalOathCollectionTests(unittest.TestCase):
             offset = int(params["$offset"][0])
             return list(rows[offset:offset + int(params["$limit"][0])])
 
-        return collect_oath.collect_operational([self.watch], key_secret=self.secret, fetch=fetch, clock=lambda: at)
+        if watches is None:
+            watches = [self.watch]
+        return collect_oath.collect_operational(watches, key_secret=self.secret, fetch=fetch, clock=lambda: at)
 
     def test_ambiguous_empty_lot_is_not_attested_complete(self):
         snapshot = self.collect("2027-01-01T12:00:00Z")
@@ -1501,7 +1517,7 @@ class OvernightNeverDefaultTests(unittest.TestCase):
         # An API row, a different user, and an older missed date cannot supply this notice.
         row["default_notice_delivered_on"] = "2027-01-01"
         for untrusted in (
-            None, {key: {**notice, "source": "user:other-user"}},
+            {}, {key: {**notice, "source": "user:other-user"}},
             {key: {**notice, "missed_hearing_on": "2026-12-30"}},
             {key: {**notice, "default_notice_delivered_on": "2026-12-29"}},
         ):
@@ -1518,7 +1534,7 @@ class OvernightNeverDefaultTests(unittest.TestCase):
 
     def test_confirmed_default_without_notice_has_a_deduplicated_non_deadline_alert(self):
         row, _ = self.default_inputs()
-        self.run_default(row)
+        self.run_default(row, {})
         watches = [self.watch]
         events = playbooks.reserve_missed_hearing_notifications(watches, now=self.now)
         self.assertEqual(len(events), 1)
@@ -1527,14 +1543,14 @@ class OvernightNeverDefaultTests(unittest.TestCase):
         self.assertNotIn("due_on", event["payload"])
         self.assertNotIn(row["ticket_number"], json.dumps(event))
         self.assertTrue(playbooks.dispatch_deadline_event(event, watches, now=self.now, accept=lambda _: True))
-        self.run_default(row, now="2027-01-01T12:01:00Z")
+        self.run_default(row, {}, now="2027-01-01T12:01:00Z")
         self.assertEqual(playbooks.reserve_missed_hearing_notifications(watches, now="2027-01-01T12:01:00Z"), [])
 
     def test_pending_notice_alert_respects_consent_and_is_retired_by_resolved_notice(self):
         row, notices = self.default_inputs()
         watches = [self.watch]
         reserve = playbooks.reserve_missed_hearing_notifications
-        self.run_default(row)
+        self.run_default(row, {})
         self.assertEqual(reserve([], now=self.now), [])
         event, = reserve(watches, now=self.now)
         self.assertFalse(playbooks.dispatch_deadline_event(event, [], now=self.now, accept=self.fail))
@@ -1551,7 +1567,7 @@ class OvernightNeverDefaultTests(unittest.TestCase):
         row, _ = self.default_inputs()
         watches = [self.watch]
         reserve = playbooks.reserve_missed_hearing_notifications
-        self.run_default(row)
+        self.run_default(row, {})
         self.assertEqual(reserve(watches, now="2027-01-03T12:01:00Z"), [])
         later = "2027-01-01T12:01:00Z"
         self.run_checks(now=later)
@@ -1560,6 +1576,35 @@ class OvernightNeverDefaultTests(unittest.TestCase):
         self.replay(complete, watches, now=later)
         self.assertFalse(playbooks.dispatch_deadline_event(event, watches, now=later, accept=self.fail))
         self.assertEqual(reserve(watches, now=later), [])
+
+    def test_unavailable_notice_feed_does_not_refresh_or_withdraw_old_deadline(self):
+        row, notices = self.default_inputs()
+        watches = [self.watch]
+        owner = self.watch["owner"]
+        absent = self.run_default(row)
+        self.assertEqual(absent, {"status": "ok", "changes": [], "notice_snapshot_status": "unavailable"})
+        self.assertEqual(playbooks.reserve_missed_hearing_notifications(watches, now=self.now), [])
+        initial, = self.run_default(row, notices)["changes"]
+        later = "2027-01-01T12:01:00Z"
+        self.assertEqual(self.run_default(row, now=later), absent)
+        self.assertEqual(playbooks.deadlines_for(owner, watches=watches, now=later)["answer"], [initial["deadline"]])
+        expired = "2027-01-03T12:01:00Z"
+        self.assertEqual(self.run_default(row, now=expired), absent)
+        self.assertEqual(playbooks.deadlines_for(owner, watches=watches, now=expired)["status"], "stale")
+        self.assertEqual(playbooks.reserve_missed_hearing_notifications(watches, now=expired), [])
+        withdrawn = self.run_default(row, {}, now=expired)
+        self.assertEqual(withdrawn["changes"][0]["change"], "needs_review")
+        alert, = playbooks.reserve_missed_hearing_notifications(watches, now=expired)
+        self.assertEqual(alert["kind"], "default_notice_missing")
+
+    def test_unavailable_notice_feed_does_not_preserve_a_superseded_default(self):
+        row, notices = self.default_inputs()
+        self.run_default(row, notices)
+        later = "2027-01-02T12:00:00Z"
+        result = self.run_default({**row, "hearing_date": "2027-01-01"}, now=later)
+        self.assertEqual(result["notice_snapshot_status"], "unavailable")
+        self.assertEqual(result["changes"][0]["reason"], "notice_snapshot_unavailable")
+        self.assertEqual(playbooks.reserve_missed_hearing_notifications([self.watch], now=later), [])
 
     def test_spoofed_public_preview_cannot_replace_a_trusted_deadline(self):
         item, = self.run_checks(self.row)
@@ -1872,7 +1917,7 @@ class OfflinePdfPacketTests(unittest.TestCase):
             ("heat_log", [], {}),
             ("heat_log", [None], {}),
             ("heat_log", [{"source": "private source"}], {}),
-            ("heat_log", [{"source": "KNYC"}], {"lang": "es"}),
+            ("heat_log", [{"source": "KNYC"}], {"lang": "unsupported"}),
         ):
             with self.subTest(kind=kind, facts=facts, options=options), self.assertRaises(ValueError):
                 self.propose(kind, facts, **options)

@@ -120,6 +120,20 @@ class OfficialOathReplayTests(unittest.TestCase):
         self.assertEqual(reply["result"], "unverifiable")
         self.assertIn("stale", reply["explanation"])
 
+    def test_controlled_conflict_and_missing_row_withhold_record_derived_claim(self):
+        original = next(row for row in self.rows if row["hearing_status"] == "RESCHEDULED")
+        modeled = _local_day_start(PUBLISHER_DAY).isoformat()
+        claim = {"claim": {"summons_number": original["ticket_number"], "hearing_date": original["hearing_date"]}}
+        other_day = (date.fromisoformat(original["hearing_date"]) + timedelta(days=1)).isoformat()
+        conflicting = {**original, "hearing_date": other_day}
+        # Construct both adverse conditions from the same real row. They make
+        # no assertion about the publisher having returned either condition.
+        for rows, reason in (([], "No exact summons number matched"), ([original, conflicting], "conflict")):
+            with self.subTest(condition=reason):
+                checked = verify_summons.verify_summons(claim, {"oath_rows": rows, "as_of": modeled, "now": modeled})
+                self.assertEqual(checked["result"], "unverifiable")
+                self.assertIn(reason, checked["explanation"])
+
 
 if __name__ == "__main__":
     unittest.main()

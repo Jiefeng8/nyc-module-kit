@@ -6,16 +6,19 @@ from datetime import date, datetime, timezone
 from hashlib import sha256
 import math
 import re
-from textwrap import wrap
 from typing import Any
 
 try:
+    from .pdf_render import build_localized_pdf, build_pdf
+    from . import pdf_locale
     from .cards_render import BANNED_PHRASES, UNOFFICIAL_NOTICE, mask_summons_number
     from .ledger import DEFAULT_LEDGER, SQLiteLedger
     from .playbooks import (COMPUTATION_CITE, FIRST_REQUEST_CITE, OATH_HEARINGS, OATH_MISSED_HEARING_CITE,
                             OATH_RESCHEDULE, _first_request_due, _ny_day, hearing_plan)
     from .verify_summons import MASKABLE_TICKET_PATTERN, MAX_SNAPSHOT_AGE, _lookup_ticket, _parse_instant, parse_sane_date
 except ImportError:
+    from pdf_render import build_localized_pdf, build_pdf
+    import pdf_locale
     from cards_render import BANNED_PHRASES, UNOFFICIAL_NOTICE, mask_summons_number
     from ledger import DEFAULT_LEDGER, SQLiteLedger
     from playbooks import (COMPUTATION_CITE, FIRST_REQUEST_CITE, OATH_HEARINGS, OATH_MISSED_HEARING_CITE,
@@ -191,41 +194,45 @@ def _project_facts(kind: str, facts: list[dict[str, Any]], user_id: str, *, stor
     return projected
 
 
-def _packet_lines(kind: str, facts: list[dict[str, Any]]) -> list[str]:
+def _packet_lines(kind: str, facts: list[dict[str, Any]], lang: str = "en") -> list[str]:
+    def t(text):
+        return pdf_locale.translate(text, lang)
+
     if kind == "hearing_checklist":
         lines = [
-            "Confirm the hearing date and how to respond with OATH.",
-            "Gather your summons and supporting records. Use OATH's official instructions.",
-            f"Official hearing guidance: {OATH_HEARINGS}",
-            f"Rescheduling: {OATH_RESCHEDULE}",
-            f"Missed hearings: {OATH_MISSED_HEARING_CITE['url']}",
-            "OATH decides whether to grant a new hearing. This checklist is not legal advice.",
+            t("Confirm the hearing date and how to respond with OATH."),
+            t("Gather your summons and supporting records. Use OATH's official instructions."),
+            f"{t('Official hearing guidance')}: {OATH_HEARINGS}",
+            f"{t('Rescheduling')}: {OATH_RESCHEDULE}",
+            f"{t('Missed hearings')}: {OATH_MISSED_HEARING_CITE['url']}",
+            t("OATH decides whether to grant a new hearing. This checklist is not legal advice."),
         ]
         fields = HEARING_FIELDS
     else:
         lines = [
-            "Readings are recorded observations. HPD determines whether heat requirements were met.",
-            "Use the official agency instructions to seek help. This log is not a legal finding.",
-            f"Official heat and hot water guidance: {HPD_GUIDANCE}",
+            t("Readings are recorded observations. HPD determines whether heat requirements were met."),
+            t("Use the official agency instructions to seek help. This log is not a legal finding."),
+            f"{t('Official heat and hot water guidance')}: {HPD_GUIDANCE}",
         ]
         fields = HEAT_FIELDS
     lines.append("")
     for index, fact in enumerate(facts, 1):
-        heading = SOURCES[fact["source"]]
+        heading = t(SOURCES[fact["source"]])
         if kind == "heat_log" and fact["source"] != USER_SOURCE:
-            heading = f"Independently sourced: {heading}"
+            heading = f"{t('Independently sourced')}: {heading}"
         lines.append(f"[{index}] {heading}")
-        lines.append(f"Source snapshot or retrieval time: {fact['fetched_at']}")
+        timestamp = fact["fetched_at"] if fact["fetched_at"] != UNKNOWN else t(UNKNOWN)
+        lines.append(f"{t('Source snapshot or retrieval time')}: {timestamp}")
         if fact["replayed"]:
-            lines.append("Replayed data.")
+            lines.append(t("Replayed data."))
         for name, value in fact["value"].items():
-            lines.append(f"{fields[name][0]}: {value} [{index}]")
+            lines.append(f"{t(fields[name][0])}: {t(UNKNOWN) if value == UNKNOWN else value} [{index}]")
         if fact["value"].get("prep_by", UNKNOWN) != UNKNOWN:
-            lines.append("The prepare-by date is a planning recommendation.")
+            lines.append(t("The prepare-by date is a planning recommendation."))
         if fact["value"].get("request_by", UNKNOWN) != UNKNOWN:
-            lines.append("This date applies only if this is your first request.")
-            lines.append(f"First-request rule: {FIRST_REQUEST_CITE['url']}")
-            lines.extend(("Time computation rule:", COMPUTATION_CITE["url"]))
+            lines.append(t("This date applies only if this is your first request."))
+            lines.append(f"{t('First-request rule')}: {FIRST_REQUEST_CITE['url']}")
+            lines.extend((f"{t('Time computation rule')}:", COMPUTATION_CITE["url"]))
         lines.append("")
     if any(phrase in "\n".join(lines).lower() for phrase in BANNED_PHRASES):
         raise ValueError("Packet wording failed validation.")
@@ -233,62 +240,19 @@ def _packet_lines(kind: str, facts: list[dict[str, Any]]) -> list[str]:
 
 
 def _pdf_document(title: str, lines: list[str]) -> bytes:
-    """Build a PDF 1.4 document with standard Courier and a byte-offset xref."""
-    width = 90
-    wrapped = []
-    for line in lines:
-        # Give destinations their own physical lines. Keep the complete URI
-        # in a link annotation even when its visible label has to be shortened.
-        parts = re.split(r"(https://[^\s]+)", line)
-        for index, part in enumerate(parts):
-            if index % 2:
-                label = part if len(part) <= width else part[:width - 15] + "... (open link)"
-                wrapped.append((label, part))
-            else:
-                wrapped.extend((text, None) for text in wrap(part, width=width))
-        if not line.strip():
-            wrapped.append(("", None))
+    return build_pdf(title, lines, UNOFFICIAL_NOTICE)
 
-    def pdf_string(value):
-        return value.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
-    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b"", b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>"]
-    page_refs = []
-    for start in range(0, len(wrapped), 46):
-        page_number = len(objects) + 1
-        page_refs.append(f"{page_number} 0 R")
-        text_lines = [(title, None), (UNOFFICIAL_NOTICE, None), ("", None), *wrapped[start:start + 46]]
-        commands = ["BT", "/F1 9 Tf", "38 750 Td", "14 TL"]
-        annotations = []
-        for index, (line, uri) in enumerate(text_lines):
-            commands.append(f"({pdf_string(line)}) Tj T*")
-            if uri is not None:
-                y = 750 - 14 * index
-                right = 38 + len(line) * 5.4  # Courier glyph width at 9 pt.
-                annotations.append((f"<< /Type /Annot /Subtype /Link /Rect [38 {y - 2} {right:.1f} {y + 9}] "
-                                    f"/Border [0 0 0] /A << /S /URI /URI ({pdf_string(uri)}) >> >>").encode("ascii"))
-        commands.append("ET")
-        refs = " ".join(f"{page_number + 2 + i} 0 R" for i in range(len(annotations)))
-        objects.append(
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {page_number + 1} 0 R /Annots [{refs}] >>".encode("ascii")
-        )
-        stream = "\n".join(commands).encode("ascii") + b"\n"
-        objects.append(f"<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"endstream")
-        objects.extend(annotations)
-    objects[1] = f"<< /Type /Pages /Kids [{' '.join(page_refs)}] /Count {len(page_refs)} >>".encode("ascii")
+def _localized_recipe(kind, facts, lang):
+    lines = [pdf_locale.translate(TITLES[kind], lang), pdf_locale.translate(UNOFFICIAL_NOTICE, lang),
+             pdf_locale.REVIEW[lang], "", *_packet_lines(kind, facts, lang)]
+    return {"lines": lines, "glyphs": pdf_locale.glyphs_for(lines, lang), "lang": lang}
 
-    document = bytearray(b"%PDF-1.4\n")
-    offsets = [0]
-    for number, body in enumerate(objects, 1):
-        offsets.append(len(document))
-        document.extend(f"{number} 0 obj\n".encode("ascii") + body + b"\nendobj\n")
-    xref = len(document)
-    document.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
-    for offset in offsets[1:]:
-        document.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
-    document.extend(f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode("ascii"))
-    return bytes(document)
+
+def _packet_pdf(kind, facts, lang):
+    if lang == "en":
+        return _pdf_document(TITLES[kind], _packet_lines(kind, facts))
+    return build_localized_pdf(**_localized_recipe(kind, facts, lang))
 
 
 def render_packet(
@@ -311,8 +275,8 @@ def render_packet(
     """
     if not isinstance(kind, str) or kind not in SUPPORTED_KINDS:
         raise ValueError("Unsupported packet kind.")
-    if lang != "en":
-        raise ValueError("Only the reviewed English packet templates are available.")
+    if lang not in pdf_locale.LANGUAGES:
+        raise ValueError("Unsupported packet language.")
     if not isinstance(user_id, str) or not user_id.strip():
         raise ValueError("A packet requires a user.")
     if not isinstance(facts_list, list) or not 1 <= len(facts_list) <= MAX_FACTS or not all(
@@ -330,7 +294,10 @@ def render_packet(
     else:
         facts_list = _resolve_heat_evidence(resolve_heat_evidence, user_id, facts_list)
     facts = _project_facts(kind, facts_list, user_id, holiday_calendar=calendar)
-    pdf_hash = sha256(_pdf_document(TITLES[kind], _packet_lines(kind, facts))).hexdigest()
+    pdf_hash = sha256(_packet_pdf(kind, facts, lang)).hexdigest()
+    preview = f"Build {TITLES[kind]} PDF ({len(facts)} cited facts). {UNOFFICIAL_NOTICE}."
+    if lang != "en":
+        preview += f" Language: {lang}. Draft translation; legal wording requires review."
     target_ledger = ledger if ledger is not None else DEFAULT_LEDGER
     return target_ledger.propose_action(
         user_id,
@@ -345,7 +312,7 @@ def render_packet(
             "facts": facts,
             "pdf_sha256": pdf_hash,
         },
-        preview=f"Build {TITLES[kind]} PDF ({len(facts)} cited facts). {UNOFFICIAL_NOTICE}.",
+        preview=preview,
         plan_id=f"packet-v2:{pdf_hash}",
         goal_id=goal_id,
     )
@@ -361,11 +328,14 @@ def _resolve_heat_evidence(resolver, user_id, requested):
 
 
 def approved_packet_pdf(action_id: str, *, user_id: str, ledger: SQLiteLedger | None = None,
-                        resolve_heat_evidence=None, resolve_hearing_evidence=None, now=None) -> bytes:
+                        resolve_heat_evidence=None, resolve_hearing_evidence=None, now=None,
+                        render_in_sandbox=None) -> bytes:
     """Return an executed packet after rechecking authorization and evidence.
 
     The host resolves the stored projections as lookup hints. Never use the
     approval payload itself as authoritative evidence.
+    A host-supplied sandbox renderer runs after approval and revalidation;
+    its bytes must match the approved digest. Sandbox errors propagate.
     """
     target_ledger = ledger if ledger is not None else DEFAULT_LEDGER
     action = target_ledger.get_action(action_id)
@@ -377,16 +347,30 @@ def approved_packet_pdf(action_id: str, *, user_id: str, ledger: SQLiteLedger | 
         raise PermissionError("Packet delivery requires an approved action owned by the requester.")
     payload = action["payload"]
     kind = payload.get("kind")
+    lang = payload.get("lang")
     if (
         not isinstance(kind, str) or kind not in SUPPORTED_KINDS
-        or action["type"] != f"packet.{kind}" or payload.get("lang") != "en"
+        or action["type"] != f"packet.{kind}" or lang not in pdf_locale.LANGUAGES
     ):
         raise ValueError("The approved action is not a supported PDF packet.")
     facts = _project_facts(kind, payload.get("facts"), user_id, stored=True)
-    pdf = _pdf_document(TITLES[kind], _packet_lines(kind, facts))
+    pdf = _packet_pdf(kind, facts, lang)
     digest = sha256(pdf).hexdigest()
     if digest != payload.get("pdf_sha256") or action.get("plan_id") != f"packet-v2:{digest}":
         raise ValueError("Packet contents changed. Preview and approve a new packet.")
+    _revalidate_packet_evidence(kind, facts, user_id, resolve_heat_evidence, resolve_hearing_evidence, now)
+    if render_in_sandbox is not None:
+        rendered = render_in_sandbox(kind, facts) if lang == "en" else render_in_sandbox(kind, facts, lang=lang)
+        if not isinstance(rendered, bytes) or rendered != pdf:
+            raise ValueError("Sandbox PDF did not match the approved packet.")
+        # A separate sandbox call can outlive authorization. Resolve again
+        # immediately before returning bytes to the authenticated host.
+        _revalidate_packet_evidence(kind, facts, user_id, resolve_heat_evidence, resolve_hearing_evidence, now)
+        return rendered
+    return pdf
+
+
+def _revalidate_packet_evidence(kind, facts, user_id, resolve_heat_evidence, resolve_hearing_evidence, now):
     if kind == "heat_log":
         resolved = _resolve_heat_evidence(resolve_heat_evidence, user_id, facts)
         if _project_facts(kind, resolved, user_id) != facts:
@@ -408,4 +392,3 @@ def approved_packet_pdf(action_id: str, *, user_id: str, ledger: SQLiteLedger | 
                 observed = _parse_instant(fact["fetched_at"])
                 if observed is None or observed > clock or clock - observed > MAX_SNAPSHOT_AGE:
                     raise PermissionError("The approved OATH snapshot is stale or invalid.")
-    return pdf

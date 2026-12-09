@@ -34,11 +34,11 @@ from urllib.request import Request, urlopen
 
 try:
     from .playbooks import _consented_bbls
-    from .verify_summons import (BOROUGH_CODES, MAX_OATH_SNAPSHOT_ROWS, OPERATIONAL_TICKET_SCHEME, PUBLIC_TICKET_SCHEME,
+    from .verify_summons import (BOROUGH_CODES, MAX_OATH_SNAPSHOT_ROWS, MAX_SNAPSHOT_AGE, OPERATIONAL_TICKET_SCHEME, PUBLIC_TICKET_SCHEME,
                                  PRIVATE_OPERATIONAL, _parse_instant, derive_bbl, parse_sane_date)
 except ImportError:
     from playbooks import _consented_bbls
-    from verify_summons import (BOROUGH_CODES, MAX_OATH_SNAPSHOT_ROWS, OPERATIONAL_TICKET_SCHEME, PUBLIC_TICKET_SCHEME,
+    from verify_summons import (BOROUGH_CODES, MAX_OATH_SNAPSHOT_ROWS, MAX_SNAPSHOT_AGE, OPERATIONAL_TICKET_SCHEME, PUBLIC_TICKET_SCHEME,
                                 PRIVATE_OPERATIONAL, _parse_instant, derive_bbl, parse_sane_date)
 
 DATASET = "jz4z-kudi"
@@ -400,16 +400,39 @@ def collect_operational(watches, *, key_secret: bytes, fetch=_fetch_json, clock=
     }
 
 
-def _write_fixture(path, snapshot):
+def _is_public_snapshot(snapshot):
     fixed = {"origin": "official_nyc_open_data", "data_class": PUBLIC_REPLAY, "identifier_scheme": PUBLIC_TICKET_SCHEME,
              "note": PUBLIC_NOTE, "dataset_id": DATASET, "api_url": API, "metadata_url": CATALOG,
              "selected_fields": list(FIELDS)}
     envelope = {*fixed, "as_of", "fetch_started_at", "fetched_at", "queries", "quality", "inventory", "oath_rows"}
-    if (
-        not isinstance(snapshot, dict) or set(snapshot) != envelope
-        or any(snapshot[key] != value for key, value in fixed.items())
-        or not _valid_public_data(snapshot)
-    ):
+    return (
+        isinstance(snapshot, dict) and set(snapshot) == envelope
+        and all(snapshot[key] == value for key, value in fixed.items())
+        and _valid_public_data(snapshot)
+    )
+
+
+def read_last_public_snapshot(path=OUTPUT, *, now=None):
+    """Read a last-successful public replay file offline, preserving both clocks."""
+    clock = _parse_instant(now) if now is not None else datetime.now(timezone.utc)
+    if clock is None:
+        raise ValueError("Invalid public snapshot inspection clock.")
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_RESPONSE_BYTES + 1)
+        snapshot = json.loads(raw) if len(raw) <= MAX_RESPONSE_BYTES else None
+    except FileNotFoundError:
+        return {"status": "missing", "snapshot": None}
+    except (OSError, ValueError, RecursionError):
+        return {"status": "invalid", "snapshot": None}
+    if not _is_public_snapshot(snapshot) or _parse_instant(snapshot["fetched_at"]) > clock:
+        return {"status": "invalid", "snapshot": None}
+    age = clock - _parse_instant(snapshot["as_of"])
+    return {"status": "stale" if age > MAX_SNAPSHOT_AGE else "available", "snapshot": snapshot}
+
+
+def _write_fixture(path, snapshot):
+    if not _is_public_snapshot(snapshot):
         raise ValueError("Only the public replay format may be written as a fixture.")
     temporary_path = None
     try:
@@ -504,11 +527,20 @@ def _valid_public_queries(queries, row_count):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--inventory-only", action="store_true", help="Print the reviewed publisher catalog profile.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--inventory-only", action="store_true", help="Print the reviewed publisher catalog profile.")
+    mode.add_argument("--last-successful", action="store_true", help="Inspect the saved replay snapshot without networking.")
     parser.add_argument("--page-size", type=int, default=PAGE_SIZE,
                         help=f"Rows per request ({MIN_PAGE_SIZE}–{PAGE_SIZE}).")
     args = parser.parse_args()
     try:
+        if args.last_successful:
+            result = read_last_public_snapshot()
+            snapshot = result["snapshot"] or {}
+            print(json.dumps({"status": result["status"], "data_class": PUBLIC_REPLAY,
+                              "as_of": snapshot.get("as_of"), "fetched_at": snapshot.get("fetched_at"),
+                              "rows": len(snapshot.get("oath_rows", []))}, indent=2))
+            return
         if args.inventory_only:
             metadata = _fetch_json(CATALOG)
             as_of = _source_time(metadata, datetime.now(timezone.utc))
