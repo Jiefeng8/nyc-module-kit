@@ -193,8 +193,10 @@ resolve it using that exact spelling or a trusted mapping.
 ### E2B execution and sponsor handoff
 
 The module implements a fixed, deterministic E2B worker. Automated tests
-exercise that worker through a mocked SDK boundary. Live E2B execution has
-not been verified. The offline demo and repository tests need no SDK or key.
+exercise that worker through a mocked SDK boundary. A live E2B run on
+synthetic input was recorded on December 7, 2026; see the
+[Track B validation record](TRACK_B_VALIDATION.md) for evidence. The offline
+demo and repository tests need no SDK or key.
 
 - Install the audited SDK in the **host** environment with
   `python -m pip install e2b==2.67.1`.
@@ -265,9 +267,11 @@ for name, image in images.items():
 Configure the returned immutable IDs on the host and keep the registry digest
 and build records alongside them. Give the job templates no IAM identities,
 credentials, MCP servers or shared volumes. Run the smoke test before enabling
-live routing. The current Track B renderer validates English PDFs. Spanish and
-Chinese font support, rendering, and approval-safe wording need coordination
-with the owner before the shared PDF template covers those languages.
+live routing. The renderer supports English, Spanish and Simplified Chinese
+hearing checklists and heat logs. Translated copy still needs bilingual legal
+review, the approval UI must surface the translation review flag, and the
+owner and Track A must coordinate before enabling delivery on the shared
+template.
 
 | Requirement | Status | Remaining integration |
 |---|---|---|
@@ -275,8 +279,8 @@ with the owner before the shared PDF template covers those languages.
 | Synthetic scores and poisoned reports | Implemented and tested locally | 50 synthetic cases, with 15 verified, 16 contradicted and 19 unverifiable. Precision and recall are 100% for each state. The 12 poisoned pairs exercise local guardrails. Owner adds them to the shared attack suite. |
 | Publisher snapshot replay | Implemented and tested locally | Three optional official-record-derived regression checks use the December 7 export. The checks do not supply independent labels or longitudinal history. |
 | Independent historical scores and lead time | Blocked by missing data | CLI and simulation are tested offline. Owner supplies the reviewed evidence below. |
-| E2B verification, synthetic replay and English hearing/heat PDFs | Implemented with mocked external dependencies | Live test is blocked by the host key and reviewed template IDs. Run the four-job smoke test and verify lifecycle logs. |
-| Shared multilingual PDF rendering | Not implemented | Owner and Track A coordinate fonts, translations and review before enabling delivery. |
+| E2B verification, synthetic replay and English hearing/heat PDFs | Implemented; live-tested on synthetic input | Host routing, production template IDs, and lifecycle log monitoring remain. |
+| Shared multilingual PDF rendering | Implemented; live-tested on synthetic input | Bilingual legal review remains. Surface the translation review flag in the approval UI; owner and Track A coordinate before enabling shared-template delivery. |
 | Live OATH operations and retained snapshots | Requires host integration | Track B tests bounded collection and fallback offline. Owner supplies the recorder, consent lookup, storage and `source.health` monitoring. Prior live 429/503 errors remain unverified this session. |
 | Deep Agents, Bedrock, DynamoDB and S3 | Requires host integration | Owner wires interrupt/resume and checkpoints, module-tagged inference with caps, durable conditional writes, and private artifact storage. The demo exercises the local ledger and calendar. |
 
