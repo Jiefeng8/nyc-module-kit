@@ -281,7 +281,8 @@ def on_goal_match(
     change_kind = str(change.get("change") or "").strip().lower()
     if change_kind not in {"new", "changed", "removed"}:
         return None
-    if change.get("ambiguous") is True or fields.get("ambiguous") is True or fields.get("confirmed") is False:
+    if any(record.get("ambiguous", False) is not False or record.get("confirmed", True) is not True
+           for record in (change, fields)):
         return None
     status = _oath_code(fields.get("hearing_status") or fields.get("status"))
     result = _oath_code(fields.get("hearing_result"))
@@ -341,7 +342,7 @@ def on_goal_match(
     changed_fields = change.get("changed_fields")
     if change_kind == "changed" and changed_fields is not None:
         if not isinstance(changed_fields, list) or not any(
-            field in {"hearing_date", "hearing_status", "hearing_result"}
+            field in {"hearing_date", "hearing_status", "hearing_result", "status"}
             for field in changed_fields if isinstance(field, str)
         ):
             return None
@@ -372,7 +373,7 @@ def on_goal_match(
     identity = (
         user_id,
         subscription.get("sub_id") or (key_type, subscription.get("key_value")),
-        raw_summons,
+        raw_summons or change.get("row_key") or change_id,
         hearing_iso,
     )
     dedupe_key = f"hearing_reminder:{uuid.uuid5(uuid.NAMESPACE_URL, repr(identity)).hex}"

@@ -81,12 +81,12 @@ except ZoneInfoNotFoundError:
     NEW_YORK = None
 
 
-def _ny_day(clock: datetime) -> date | None:
+def _ny_local(clock: datetime) -> datetime | None:
     if clock.utcoffset() is None:
         return None
     if NEW_YORK is not None:
         try:
-            return clock.astimezone(NEW_YORK).date()
+            return clock.astimezone(NEW_YORK).replace(tzinfo=None)
         except OverflowError:
             return None
     try:
@@ -102,7 +102,12 @@ def _ny_day(clock: datetime) -> date | None:
     november = datetime(clock.year, 11, 1, 6, tzinfo=timezone.utc)
     spring = march + timedelta(days=(6 - march.weekday()) % 7)
     autumn = november + timedelta(days=(6 - november.weekday()) % 7)
-    return (clock - timedelta(hours=4 if spring <= clock < autumn else 5)).date()
+    return (clock - timedelta(hours=4 if spring <= clock < autumn else 5)).replace(tzinfo=None)
+
+
+def _ny_day(clock: datetime) -> date | None:
+    local = _ny_local(clock)
+    return local.date() if local is not None else None
 
 
 def hearing_time_has_passed(hearing_date_str: Any, clock: datetime) -> bool:
@@ -119,24 +124,10 @@ def hearing_time_has_passed(hearing_date_str: Any, clock: datetime) -> bool:
         return True
     if hearing_local.tzinfo is not None:
         return True
-    if clock.tzinfo is None:
-        return True
-    if NEW_YORK is not None:
-        try:
-            local_now = clock.astimezone(NEW_YORK).replace(tzinfo=None)
-        except (OverflowError, ValueError):
-            return True
-    else:
-        instant = clock.astimezone(timezone.utc)
-        if instant.year < 2007:
-            return True
-        march = datetime(instant.year, 3, 8, 7, tzinfo=timezone.utc)
-        november = datetime(instant.year, 11, 1, 6, tzinfo=timezone.utc)
-        spring = march + timedelta(days=(6 - march.weekday()) % 7)
-        autumn = november + timedelta(days=(6 - november.weekday()) % 7)
-        offset = 4 if spring <= instant < autumn else 5
-        local_now = (instant - timedelta(hours=offset)).replace(tzinfo=None)
-    return hearing_local <= local_now
+    if hearing_local.time() == datetime.min.time():
+        return False  # OATH encodes date-only records at midnight.
+    local_now = _ny_local(clock)
+    return local_now is None or hearing_local <= local_now
 
 
 def _first_request_due(notice_on: date, calendar: Any) -> date | None:
