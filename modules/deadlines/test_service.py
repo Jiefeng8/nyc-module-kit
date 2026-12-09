@@ -251,6 +251,54 @@ class GoalMatchAndVerifiedHandlerTests(unittest.TestCase):
 
 
 class ScheduledDispatchAndRouterTests(unittest.TestCase):
+    def test_aware_clock_rejects_naive_values(self):
+        for value in (datetime(2026, 12, 10, 12), "2026-12-10T12:00:00"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                service._resolve_now_utc(value)
+        self.assertEqual(
+            service._resolve_now_utc("2026-12-10T12:00:00-05:00"),
+            datetime(2026, 12, 10, 17, tzinfo=timezone.utc),
+        )
+
+    def test_event_ledger_rejects_shared_deadline_database(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shared = Path(tmpdir) / "deadlines.sqlite3"
+            with patch.dict(os.environ, {"NYC_DEADLINES_DB": str(shared)}):
+                with self.assertRaisesRegex(ValueError, "separate database"):
+                    service.configure_watch_provider(
+                        None, event_ledger=types.SimpleNamespace(db_path=str(shared))
+                    )
+
+    def test_direct_deadlines_query_uses_generator_watch_provider(self):
+        watch = {"owner": "u_direct", "key_type": "bbl", "key_value": "3012340001"}
+        with patch.object(service, "_WATCH_PROVIDER", lambda: (item for item in [watch])), patch.object(
+            service, "_playbooks_deadlines_for", return_value={"answer": []}
+        ) as query:
+            result = service.deadlines_for("u_direct", now="2026-12-10T12:00:00Z")
+        query.assert_called_once_with(
+            "u_direct", keys=None, horizon_days=90,
+            now="2026-12-10T12:00:00Z", watches=(watch,),
+        )
+        self.assertEqual(result, {"answer": []})
+
+    def test_dispatch_materializes_generators_and_refreshes_for_revocation(self):
+        watch = {"owner": "u_dispatch", "key_type": "bbl", "key_value": "3012340001"}
+        provider_results = iter([(item for item in [watch]), iter(())])
+        provider = lambda: next(provider_results)
+        event = {"event_id": "event-1", "topic": "deadline.due", "payload": {}}
+        ledger_stub = types.SimpleNamespace(db_path="dispatch.sqlite3")
+        with patch.object(service, "_WATCH_PROVIDER", provider), patch.object(
+            service, "_DEADLINE_EVENT_LEDGER", ledger_stub
+        ), patch.object(service, "reserve_deadline_events", return_value=[event]) as reserve, patch.object(
+            service, "reserve_missed_hearing_notifications", return_value=[]
+        ), patch.object(service, "dispatch_deadline_event", return_value=False) as dispatch:
+            result = service.dispatch_due_deadline_events(now="2026-12-10T12:00:00Z")
+        reserve.assert_called_once_with((watch,), now="2026-12-10T12:00:00Z", horizon_days=1, limit=100)
+        dispatch.assert_called_once_with(
+            event, (), now="2026-12-10T12:00:00Z", accept=unittest.mock.ANY,
+        )
+        self.assertEqual(result["failed"], 1)
+
     def test_dispatch_due_deadline_events_noops_offline_and_dispatches_to_ledger(self):
         service.configure_watch_provider(None)
         noop = service.dispatch_due_deadline_events()
@@ -422,7 +470,7 @@ class ScheduledDispatchAndRouterTests(unittest.TestCase):
             service, "deadlines_for", return_value={"answer": []},
         ) as list_deadlines:
             reply = routes[("GET", "/deadlines")](horizon_days=90, session_user_id="u_r")
-            list_deadlines.assert_called_once_with("u_r", horizon_days=90, watches=tuple(watches))
+            list_deadlines.assert_called_once_with("u_r", horizon_days=90)
             self.assertEqual(reply["answer"], [])
 
         # POST /playbooks/{playbook_id}/run rejects spoofed user_id and previews cleanly
@@ -467,6 +515,24 @@ class ScheduledDispatchAndRouterTests(unittest.TestCase):
                 session_user_id="u_r",
             )
         self.assertEqual(bad_facts.exception.status_code, 400)
+
+        for endpoint, body in (
+            ("/grants", {"scope": 123}),
+            ("/grants", {"limits": "bad"}),
+            ("/grants", {"expires_at": "not-an-iso-date"}),
+            ("/grants", {"limits": {"max_per_day": "many"}}),
+            ("/approvals/{action_id}/decide", {"edits": "bad"}),
+            ("/playbooks/{playbook_id}/run", {"goal_id": 123}),
+        ):
+            with self.subTest(endpoint=endpoint, body=body):
+                with self.assertRaises(FakeHTTPException) as invalid_body:
+                    if endpoint == "/approvals/{action_id}/decide":
+                        routes[("POST", endpoint)]("missing", body, session_user_id="u_r")
+                    elif endpoint == "/playbooks/{playbook_id}/run":
+                        routes[("POST", endpoint)]("oath-never-default", body, session_user_id="u_r")
+                    else:
+                        routes[("POST", endpoint)](body, session_user_id="u_r")
+                self.assertEqual(invalid_body.exception.status_code, 400)
 
         pkt_action = routes[("POST", "/packets/render")](
             {

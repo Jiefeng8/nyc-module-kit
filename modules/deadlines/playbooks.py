@@ -129,7 +129,7 @@ def _first_request_due(notice_on: date, calendar: Any) -> date | None:
     return None
 
 def _open_deadlines() -> sqlite3.Connection:
-    path = Path(os.environ.get("NYC_DEADLINES_DB") or Path.home() / ".nyc-module-kit" / "deadlines.sqlite3")
+    path = _deadlines_db_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     connection = sqlite3.connect(path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
     try:
@@ -139,6 +139,11 @@ def _open_deadlines() -> sqlite3.Connection:
         connection.close()
         raise
     return connection
+
+
+def _deadlines_db_path() -> Path:
+    """Return the configured deadlines database path without opening it."""
+    return Path(os.environ.get("NYC_DEADLINES_DB") or Path.home() / ".nyc-module-kit" / "deadlines.sqlite3")
 
 
 def _initialize_deadlines(connection: sqlite3.Connection) -> None:

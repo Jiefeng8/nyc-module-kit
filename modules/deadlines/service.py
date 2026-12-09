@@ -8,10 +8,12 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta, timezone
 import logging
+from pathlib import Path
 from typing import Any
 import uuid
 
 try:
+    from . import playbooks as _playbooks
     from .cards_render import (
         approval_text_fallback,
         hearing_text_fallback,
@@ -26,7 +28,7 @@ try:
         _confirms_upcoming,
         _ny_day,
         _oath_code,
-        deadlines_for,
+        deadlines_for as _playbooks_deadlines_for,
         dispatch_deadline_event,
         hearing_plan,
         reserve_deadline_events,
@@ -36,6 +38,7 @@ try:
     )
     from .verify_summons import MASKABLE_TICKET_PATTERN, _lookup_ticket, _parse_instant, verify_summons
 except ImportError:
+    import playbooks as _playbooks
     from cards_render import (
         approval_text_fallback,
         hearing_text_fallback,
@@ -50,7 +53,7 @@ except ImportError:
         _confirms_upcoming,
         _ny_day,
         _oath_code,
-        deadlines_for,
+        deadlines_for as _playbooks_deadlines_for,
         dispatch_deadline_event,
         hearing_plan,
         reserve_deadline_events,
@@ -73,7 +76,9 @@ def _resolve_now_utc(now: str | datetime | date | None = None) -> datetime:
     if now is None:
         return datetime.now(timezone.utc)
     if isinstance(now, datetime):
-        return now.astimezone(timezone.utc) if now.tzinfo else now.replace(tzinfo=timezone.utc)
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("now datetime must be timezone-aware")
+        return now.astimezone(timezone.utc)
     if isinstance(now, date):
         return datetime(now.year, now.month, now.day, 12, 0, tzinfo=timezone.utc)
     if isinstance(now, str) and now.strip():
@@ -83,7 +88,9 @@ def _resolve_now_utc(now: str | datetime | date | None = None) -> datetime:
         if text.endswith("Z"):
             text = text[:-1] + "+00:00"
         parsed = datetime.fromisoformat(text)
-        return parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError("now timestamp must include a timezone")
+        return parsed.astimezone(timezone.utc)
     raise ValueError("now must be an ISO timestamp, datetime, date, or None")
 
 
@@ -93,11 +100,34 @@ def configure_watch_provider(
     event_ledger: SQLiteLedger | None = None,
 ) -> None:
     """Register trusted watches and a file-backed outbox for scheduled delivery."""
-    if event_ledger is not None and event_ledger.db_path in {"", ":memory:"}:
-        raise ValueError("Scheduled deadline delivery requires a file-backed ledger.")
+    if event_ledger is not None:
+        _validate_event_ledger(event_ledger, error_type=ValueError)
     global _WATCH_PROVIDER, _DEADLINE_EVENT_LEDGER
     _WATCH_PROVIDER = provider
     _DEADLINE_EVENT_LEDGER = event_ledger
+
+
+def _validate_event_ledger(event_ledger: Any, *, error_type: type[Exception]) -> None:
+    ledger_path = getattr(event_ledger, "db_path", None)
+    if not isinstance(ledger_path, (str, Path)) or str(ledger_path) in {"", ":memory:"}:
+        raise error_type("Scheduled deadline delivery requires a file-backed ledger.")
+    if Path(ledger_path).resolve() == _playbooks._deadlines_db_path().resolve():
+        raise error_type("Deadline delivery ledger must use a separate database file.")
+
+
+def deadlines_for(
+    user_id: str,
+    *,
+    keys: list[str] | None = None,
+    horizon_days: int = 90,
+    now: str | datetime | date | None = None,
+    watches: Any = None,
+) -> dict[str, Any]:
+    """Query deadlines using the configured trusted watch provider by default."""
+    resolved_watches = _current_watches() if watches is None else watches
+    return _playbooks_deadlines_for(
+        user_id, keys=keys, horizon_days=horizon_days, now=now, watches=resolved_watches
+    )
 
 
 def _current_watches() -> tuple[dict[str, Any], ...]:
@@ -502,6 +532,8 @@ def dispatch_due_deadline_events(
     limit: int = 100,
 ) -> dict[str, Any]:
     """Reserve and durably dispatch due deadline and missed-hearing events to the ledger bus."""
+    # Materialize once for reservation; generators are single-use. Refresh the
+    # provider before each acceptance so a revocation takes effect immediately.
     resolved_watches = tuple(watches) if watches is not None else _current_watches()
     if not resolved_watches:
         return {"reserved": 0, "dispatched": 0, "failed": 0, "skipped": True}
@@ -509,8 +541,9 @@ def dispatch_due_deadline_events(
     now_dt = _resolve_now_utc(now)
     now_iso = now_dt.isoformat().replace("+00:00", "Z")
     target_ledger = ledger_instance if ledger_instance is not None else _DEADLINE_EVENT_LEDGER
-    if target_ledger is None or target_ledger.db_path in {"", ":memory:"}:
+    if target_ledger is None:
         raise RuntimeError("Configure a durable event ledger before dispatching deadline events.")
+    _validate_event_ledger(target_ledger, error_type=RuntimeError)
 
     due_events = reserve_deadline_events(resolved_watches, now=now_iso, horizon_days=horizon_days, limit=limit)
     missed_events = reserve_missed_hearing_notifications(resolved_watches, now=now_iso, limit=limit)
@@ -533,6 +566,7 @@ def dispatch_due_deadline_events(
         queued_event = None
         try:
             current_watches = _current_watches() if watches is None else resolved_watches
+            current_watches = tuple(current_watches or ())
             accepted = dispatch_deadline_event(event, current_watches, now=now_iso, accept=_accept)
         except Exception:
             _LOG.exception("Failed to dispatch a deadline event")
@@ -623,6 +657,15 @@ def build_router(
                     detail="Caller-supplied user_id does not match authenticated session",
                 )
 
+    def _body_object(value: Any, label: str = "body") -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise HTTPException(status_code=400, detail=f"{label} must be an object")
+        return value
+
+    def _optional_string(body: dict[str, Any], key: str) -> None:
+        if key in body and body[key] is not None and not isinstance(body[key], str):
+            raise HTTPException(status_code=400, detail=f"{key} must be a string")
+
     def _raise_http(exc: Exception) -> None:
         if isinstance(exc, KeyError):
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -648,8 +691,15 @@ def build_router(
         body: dict[str, Any],
         session_user_id: str = Depends(resolved_auth),
     ) -> dict[str, Any]:
+        body = _body_object(body)
         uid = _require_session_user(session_user_id)
         _reject_spoofed_user_id(body, uid)
+        if "choice" in body and not isinstance(body["choice"], str):
+            raise HTTPException(status_code=400, detail="choice must be a string")
+        if "plan_hash" in body and not isinstance(body["plan_hash"], str):
+            raise HTTPException(status_code=400, detail="plan_hash must be a string")
+        if body.get("edits") is not None and not isinstance(body["edits"], dict):
+            raise HTTPException(status_code=400, detail="edits must be an object")
         try:
             return target_ledger.decide(
                 action_id,
@@ -684,8 +734,32 @@ def build_router(
         body: dict[str, Any],
         session_user_id: str = Depends(resolved_auth),
     ) -> dict[str, Any]:
+        body = _body_object(body)
         uid = _require_session_user(session_user_id)
         _reject_spoofed_user_id(body, uid)
+        for key in ("action_type", "tier"):
+            if key in body and not isinstance(body[key], str):
+                raise HTTPException(status_code=400, detail=f"{key} must be a string")
+        if not isinstance(body.get("scope", {}), dict):
+            raise HTTPException(status_code=400, detail="scope must be an object")
+        if body.get("limits") is not None and not isinstance(body["limits"], dict):
+            raise HTTPException(status_code=400, detail="limits must be an object")
+        if body.get("limits") is not None and "max_per_day" in body["limits"]:
+            cap = body["limits"]["max_per_day"]
+            if type(cap) is not int or cap < 1:
+                raise HTTPException(status_code=400, detail="limits.max_per_day must be a positive integer")
+        if body.get("expires_at") is not None and not isinstance(body["expires_at"], str):
+            raise HTTPException(status_code=400, detail="expires_at must be a string")
+        if body.get("expires_at") is not None:
+            try:
+                expiration_text = body["expires_at"].strip()
+                if expiration_text.endswith("Z"):
+                    expiration_text = expiration_text[:-1] + "+00:00"
+                expiration = datetime.fromisoformat(expiration_text)
+                if expiration.tzinfo is None or expiration.utcoffset() is None:
+                    raise ValueError("timezone required")
+            except (ValueError, OverflowError):
+                raise HTTPException(status_code=400, detail="expires_at must be a timezone-aware ISO timestamp")
         try:
             return target_ledger.create_grant(
                 uid,
@@ -717,8 +791,11 @@ def build_router(
         body: dict[str, Any],
         session_user_id: str = Depends(resolved_auth),
     ) -> dict[str, Any]:
+        body = _body_object(body)
         uid = _require_session_user(session_user_id)
         _reject_spoofed_user_id(body, uid)
+        if "paused" in body and not isinstance(body["paused"], bool):
+            raise HTTPException(status_code=400, detail="paused must be a boolean")
         try:
             return target_ledger.pause_autonomy(
                 uid,
@@ -738,7 +815,7 @@ def build_router(
         uid = _require_session_user(session_user_id)
         _reject_spoofed_user_id({"user_id": user_id}, uid)
         try:
-            return deadlines_for(uid, horizon_days=horizon_days, watches=_current_watches())
+            return deadlines_for(uid, horizon_days=horizon_days)
         except Exception as exc:
             _raise_http(exc)
             raise
@@ -749,9 +826,16 @@ def build_router(
         body: dict[str, Any],
         session_user_id: str = Depends(resolved_auth),
     ) -> dict[str, Any]:
+        body = _body_object(body)
         uid = _require_session_user(session_user_id)
         _reject_spoofed_user_id(body, uid)
-        trigger = body.get("trigger") if isinstance(body.get("trigger"), dict) else body
+        if "trigger" in body and not isinstance(body["trigger"], dict):
+            raise HTTPException(status_code=400, detail="trigger must be an object")
+        if "dry_run" in body and not isinstance(body["dry_run"], bool):
+            raise HTTPException(status_code=400, detail="dry_run must be a boolean")
+        _optional_string(body, "goal_id")
+        _optional_string(body, "now")
+        trigger = body.get("trigger", body)
         try:
             return run_playbook(
                 playbook_id,
@@ -770,11 +854,18 @@ def build_router(
         body: dict[str, Any],
         session_user_id: str = Depends(resolved_auth),
     ) -> dict[str, Any]:
+        body = _body_object(body)
         uid = _require_session_user(session_user_id)
         _reject_spoofed_user_id(body, uid)
         facts_in = body.get("facts")
         if not isinstance(facts_in, list):
             raise HTTPException(status_code=400, detail="facts must be a list")
+        if not all(isinstance(item, dict) for item in facts_in):
+            raise HTTPException(status_code=400, detail="facts must contain objects")
+        for key in ("kind", "lang"):
+            if key in body and not isinstance(body[key], str):
+                raise HTTPException(status_code=400, detail=f"{key} must be a string")
+        _optional_string(body, "goal_id")
         try:
             return render_packet(
                 str(body.get("kind", "")),
