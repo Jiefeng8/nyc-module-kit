@@ -299,6 +299,16 @@ class ScheduledDispatchAndRouterTests(unittest.TestCase):
         )
         self.assertEqual(result["failed"], 1)
 
+        single_snapshot = iter([watch])
+        with patch.object(service, "_WATCH_PROVIDER", lambda: single_snapshot), patch.object(
+            service, "_DEADLINE_EVENT_LEDGER", ledger_stub
+        ), patch.object(service, "reserve_deadline_events", return_value=[event]), patch.object(
+            service, "reserve_missed_hearing_notifications", return_value=[]
+        ), patch.object(service, "dispatch_deadline_event", return_value=True) as dispatch:
+            result = service.dispatch_due_deadline_events(now="2026-12-10T12:00:00Z")
+        self.assertEqual(dispatch.call_args.args[1], (watch,))
+        self.assertEqual(result["dispatched"], 1)
+
     def test_dispatch_due_deadline_events_noops_offline_and_dispatches_to_ledger(self):
         service.configure_watch_provider(None)
         noop = service.dispatch_due_deadline_events()

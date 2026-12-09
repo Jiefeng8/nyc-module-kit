@@ -5,7 +5,7 @@ CI can import this file with no installed packages and no API keys.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from datetime import date, datetime, timedelta, timezone
 import logging
 from pathlib import Path
@@ -534,7 +534,9 @@ def dispatch_due_deadline_events(
     """Reserve and durably dispatch due deadline and missed-hearing events to the ledger bus."""
     # Materialize once for reservation; generators are single-use. Refresh the
     # provider before each acceptance so a revocation takes effect immediately.
-    resolved_watches = tuple(watches) if watches is not None else _current_watches()
+    provider = _WATCH_PROVIDER if watches is None else None
+    initial = provider() if provider is not None else watches
+    resolved_watches = tuple(initial or ())
     if not resolved_watches:
         return {"reserved": 0, "dispatched": 0, "failed": 0, "skipped": True}
 
@@ -565,8 +567,13 @@ def dispatch_due_deadline_events(
     for event in all_events:
         queued_event = None
         try:
-            current_watches = _current_watches() if watches is None else resolved_watches
-            current_watches = tuple(current_watches or ())
+            current_watches = resolved_watches
+            if provider is not None:
+                refreshed = _WATCH_PROVIDER() if _WATCH_PROVIDER is not None else ()
+                # The same one-shot iterator represents this batch's original
+                # snapshot. A replacement (even empty) supplies new consent.
+                if refreshed is not initial or not isinstance(initial, Iterator):
+                    current_watches = tuple(refreshed or ())
             accepted = dispatch_deadline_event(event, current_watches, now=now_iso, accept=_accept)
         except Exception:
             _LOG.exception("Failed to dispatch a deadline event")
