@@ -16,6 +16,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 from pathlib import Path
 import secrets
 import sqlite3
@@ -615,7 +616,7 @@ class SQLiteLedger:
             except Exception:
                 # Outbox persistence is authoritative; one consumer must not prevent
                 # other in-process listeners from seeing the event.
-                continue
+                logging.getLogger(__name__).exception("Outbox listener failed for topic %s", event["topic"])
 
     def _emit(self, topic: str, payload: dict[str, Any], *, ts: datetime) -> dict[str, Any]:
         return self.emit_event(topic, payload, now=ts)
@@ -902,8 +903,9 @@ class SQLiteLedger:
             self._conn.execute("BEGIN IMMEDIATE")
             if dedupe_key is not None:
                 existing = self._conn.execute(
-                    "SELECT * FROM actions WHERE action_id = ? OR substr(action_id, 1, length(?)) = ? ORDER BY created_at DESC, action_id DESC LIMIT 1",
-                    (action_id, action_id + "_", action_id + "_"),
+                    """SELECT * FROM actions WHERE action_id = ? OR action_id GLOB ?
+                       ORDER BY rowid DESC LIMIT 1""",
+                    (action_id, action_id + "_*"),
                 ).fetchone()
                 if existing is not None:
                     existing_action = self._row_to_action(existing)
@@ -911,11 +913,9 @@ class SQLiteLedger:
                         return existing_action
                     # Keep the old row for audit and create a fresh attempt. The
                     # transaction lock makes retry numbering safe across instances.
-                    retries = self._conn.execute(
-                        "SELECT COUNT(*) AS cnt FROM actions WHERE substr(action_id, 1, length(?)) = ?",
-                        (action_id + "_", action_id + "_"),
-                    ).fetchone()["cnt"]
-                    action_id = f"{action_id}_{retries + 1}"
+                    suffix = existing["action_id"][len(action_id):]
+                    attempt = int(suffix[1:]) if suffix else 0
+                    action_id = f"{action_id}_{attempt + 1}"
 
             matching_grant = None
             if proposed_by == "module":
